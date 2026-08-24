@@ -270,7 +270,6 @@ def test_mam_partial_and_local_planner_masks_use_contiguous_windows():
 
 def test_mam_mixed_mask_specs_and_composition_assignment():
     args = SimpleNamespace(
-        mask_type="random_mask",
         mask_types="pose,points,mix0",
         retain_ratio=0.2,
         retain_ratios="0.3,0.4,0.9",
@@ -294,6 +293,21 @@ def test_mam_mixed_mask_specs_and_composition_assignment():
     }
     assert counts == {"pose": 5, "points": 3, "mix0": 2}
     assert [spec["retain_ratio"] for spec in specs] == [0.3, 0.4, None]
+
+
+def test_mam_data_augmentation_expands_500_trajectories_to_five_masks_each():
+    specs = [{"mask_type": f"mask_{slot}", "mask_type_slot": slot} for slot in range(5)]
+
+    assigned = convert_libero_absolute_to_mam._assign_mask_specs(
+        list(range(500)),
+        specs,
+        assign_mode="one_demo_multi_mask",
+        seed=0,
+    )
+
+    assert len(assigned) == 500
+    assert all(episode_specs == specs for episode_specs in assigned.values())
+    assert sum(len(episode_specs) for episode_specs in assigned.values()) == 2500
 
 
 def test_mam_composition_assignment_maintains_proportions_per_task():
@@ -363,21 +377,18 @@ def test_mam_composition_assignment_requires_task_metadata():
 
 def test_mam_resolves_reference_experiment_train_and_eval_masks_independently():
     args = SimpleNamespace(
-        mask_type="random_mask",
-        mask_types=None,
-        mask_assign_mode="one_demo_multi_mask",
+        mask_types="random_mask",
+        data_augmentation=False,
         mask_composition=None,
         retain_ratio=0.2,
         retain_ratios=None,
         mask_seq_len=20,
         mask_seq_lens=None,
         train_mask_types="points,3D_points,3D_points,pose_motion_planning",
-        train_mask_assign_mode="composition",
         train_mask_composition="0.25,0.25,0.25,0.25",
         train_retain_ratios="1,1,0.2,0.2",
         train_mask_seq_lens=None,
         eval_mask_types="points,3D_points,3D_points,pose_motion_planning,mix0",
-        eval_mask_assign_mode="composition",
         eval_mask_composition="0.2,0.2,0.2,0.2,0.2",
         eval_retain_ratios="1,1,0.2,0.2,1",
         eval_mask_seq_lens=None,
@@ -403,6 +414,10 @@ def test_mam_resolves_reference_experiment_train_and_eval_masks_independently():
     assert [spec["retain_ratio"] for spec in eval_specs] == [1.0, 1.0, 0.2, 0.2, None]
     assert convert_libero_absolute_to_mam._resolve_mask_assign_mode(args, "train") == "composition"
     assert convert_libero_absolute_to_mam._resolve_mask_assign_mode(args, "eval") == "composition"
+
+    args.data_augmentation = True
+    assert convert_libero_absolute_to_mam._resolve_mask_assign_mode(args, "train") == "one_demo_multi_mask"
+    assert convert_libero_absolute_to_mam._resolve_mask_assign_mode(args, "eval") == "one_demo_multi_mask"
 
 
 def test_mam_full_mask_type_is_no_longer_supported():

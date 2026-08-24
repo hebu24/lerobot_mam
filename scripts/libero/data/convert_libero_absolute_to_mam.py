@@ -103,21 +103,20 @@ def parse_args() -> argparse.Namespace:
             "episodes in that split, and write --output-root directly with new masks."
         ),
     )
-    parser.add_argument("--mask-type", type=str, default="random_mask")
     parser.add_argument(
         "--mask-types",
         type=str,
-        default=None,
-        help="Comma-separated mask types used to build a mixed-mask dataset.",
+        default="random_mask",
+        help="Comma-separated mask type list. A single-mask dataset uses a one-item list.",
     )
     parser.add_argument(
-        "--mask-assign-mode",
-        choices=("one_demo_multi_mask", "composition"),
-        default="one_demo_multi_mask",
+        "--data-augmentation",
+        choices=("true", "false"),
+        default="true",
         help=(
-            "one_demo_multi_mask duplicates every source episode for every mask type; "
-            "composition assigns exactly one mask type to each source episode while "
-            "maintaining the requested proportions independently within every task."
+            "When true, duplicate every source episode for every mask in --mask-types. "
+            "When false, assign exactly one listed mask to each source episode while "
+            "maintaining the requested composition independently within every task."
         ),
     )
     parser.add_argument(
@@ -146,12 +145,6 @@ def parse_args() -> argparse.Namespace:
             type=str,
             default=None,
             help=f"Comma-separated mask types for the {split} split. Defaults to --mask-types.",
-        )
-        parser.add_argument(
-            f"--{split}-mask-assign-mode",
-            choices=("one_demo_multi_mask", "composition"),
-            default=None,
-            help=f"Mask assignment mode for the {split} split.",
         )
         parser.add_argument(
             f"--{split}-mask-composition",
@@ -195,11 +188,8 @@ def parse_args() -> argparse.Namespace:
 def _resolve_mask_types(args: argparse.Namespace, split: str | None = None) -> list[str]:
     raw_mask_types = getattr(args, f"{split}_mask_types", None) if split is not None else None
     if raw_mask_types is None:
-        raw_mask_types = getattr(args, "mask_types", None)
-    if raw_mask_types is None:
-        mask_types = [str(args.mask_type).strip()]
-    else:
-        mask_types = [item.strip() for item in str(raw_mask_types).split(",")]
+        raw_mask_types = getattr(args, "mask_types", "random_mask")
+    mask_types = [item.strip() for item in str(raw_mask_types).split(",")]
     if not mask_types or any(not item for item in mask_types):
         raise ValueError("--mask-types must contain one or more non-empty comma-separated values.")
     unsupported = sorted(set(mask_types) - SUPPORTED_MASK_TYPES)
@@ -235,9 +225,18 @@ def _resolve_split_option(args: argparse.Namespace, split: str | None, name: str
     return getattr(args, name, None)
 
 
+def _resolve_data_augmentation(args: argparse.Namespace) -> bool:
+    value = getattr(args, "data_augmentation", True)
+    if isinstance(value, str):
+        if value not in {"true", "false"}:
+            raise ValueError(f"data_augmentation must be true or false, got {value!r}.")
+        return value == "true"
+    return bool(value)
+
+
 def _resolve_mask_assign_mode(args: argparse.Namespace, split: str | None = None) -> str:
-    value = _resolve_split_option(args, split, "mask_assign_mode")
-    return "one_demo_multi_mask" if value is None else str(value)
+    del split
+    return "one_demo_multi_mask" if _resolve_data_augmentation(args) else "composition"
 
 
 def _resolve_mask_specs(
@@ -735,7 +734,7 @@ def _write_existing_split_with_new_masks(
     root: Path,
     args: argparse.Namespace,
 ) -> None:
-    """Fast path for composition remasking: preserve every column except the mask."""
+    """Fast path without data augmentation: preserve every column except the mask."""
 
     dataset_split = str(read_libero_pipeline_manifest(args.input_root)["dataset_split"])
     episode_ids = sorted(int(row["episode_index"]) for row in source.meta.episodes)
@@ -744,8 +743,8 @@ def _write_existing_split_with_new_masks(
     mask_assign_mode = _resolve_mask_assign_mode(args, split=dataset_split)
     if mask_assign_mode != "composition":
         raise ValueError(
-            "Fast --remask-existing-split currently requires mask_assign_mode=composition "
-            "because one_demo_multi_mask changes the episode count."
+            "Fast --remask-existing-split is only available with --data-augmentation=false "
+            "because augmentation changes the episode count."
         )
     assigned_mask_specs = _assign_mask_specs(
         episode_ids,
@@ -900,6 +899,7 @@ def _write_existing_split_with_new_masks(
         "source_repo_id": absolute_source_repo_id,
         "source_episode_ids": manifest_source_episode_ids,
         "mask_types": [str(spec["mask_type"]) for spec in mask_specs],
+        "data_augmentation": _resolve_data_augmentation(args),
         "mask_assign_mode": mask_assign_mode,
         "mask_composition_scope": "per_task",
         "mask_specs": mask_specs,
@@ -1081,6 +1081,7 @@ def _write_split(
             "source_repo_id": absolute_source_repo_id,
             "source_episode_ids": manifest_source_episode_ids,
             "mask_types": [str(spec["mask_type"]) for spec in mask_specs],
+            "data_augmentation": _resolve_data_augmentation(args),
             "mask_assign_mode": mask_assign_mode,
             "mask_composition_scope": (
                 "per_task" if mask_assign_mode == "composition" else "all_source_episodes"
@@ -1219,6 +1220,7 @@ def main() -> None:
         "explicit_eval_episode_ids": args.eval_episode_ids,
         "train_mask_types": train_mask_types,
         "eval_mask_types": eval_mask_types,
+        "data_augmentation": _resolve_data_augmentation(args),
         "train_mask_assign_mode": train_mask_assign_mode,
         "eval_mask_assign_mode": eval_mask_assign_mode,
         "train_mask_composition_scope": (

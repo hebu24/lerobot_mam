@@ -64,13 +64,13 @@ export DATASET_ROOT="${DATASET_ROOT:-outputs/datasets/libero10_mam_v3_unfiltered
 export MAM_EVAL_DATASET_REPO_ID="${MAM_EVAL_DATASET_REPO_ID:-local/libero10_mam_v3_unfiltered_eval}"
 export MAM_EVAL_DATASET_ROOT="${MAM_EVAL_DATASET_ROOT:-outputs/datasets/libero10_mam_v3_unfiltered_eval}"
 
-# Mask/MAM contract. MASK_TYPES accepts a comma-separated mixed-mask list and is
-# validated against the materialized dataset. MASK_TYPE remains the single-mask
-# compatibility default.
-export MASK_TYPE="${MASK_TYPE:-random_mask}"
-export MASK_TYPES="${MASK_TYPES:-${MASK_TYPE}}"
+# Mask/MAM contract. All mask settings are comma-separated lists; a single-mask
+# dataset uses a one-item list. DATA_AUGMENTATION=true expands every trajectory
+# once per mask, while false assigns one listed mask to each trajectory.
+export MASK_TYPES="${MASK_TYPES:-pose,points,3D_points,random_mask,mix0}"
 export TRAIN_MASK_TYPES="${TRAIN_MASK_TYPES:-${MASK_TYPES}}"
 export EVAL_MASK_TYPES="${EVAL_MASK_TYPES:-${TRAIN_MASK_TYPES}}"
+export DATA_AUGMENTATION="${DATA_AUGMENTATION:-true}"
 export MASK_LOSS_MODE="${MASK_LOSS_MODE:-weighted}"
 export MASK_KNOWN_REGION_WEIGHT="${MASK_KNOWN_REGION_WEIGHT:-0.2}"
 export MASK_INPAINTING="${MASK_INPAINTING:-false}"
@@ -154,7 +154,7 @@ export SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-false}"
 export DRY_RUN="${DRY_RUN:-false}"
 
 for boolean_name in \
-  ENABLE_EVAL MASK_INPAINTING MASK_PADDING_LOSS DO_MASK_LOSS_FOR_PADDING \
+  ENABLE_EVAL DATA_AUGMENTATION MASK_INPAINTING MASK_PADDING_LOSS DO_MASK_LOSS_FOR_PADDING \
   PUSH_TO_HUB WANDB_ENABLE CUDNN_DETERMINISTIC \
   UNET_USE_FILM_SCALE_MODULATION DIT_USE_POSITIONAL_ENCODING DIT_USE_ROPE \
   SKIP_PREFLIGHT DRY_RUN; do
@@ -184,13 +184,21 @@ import sys
 from pathlib import Path
 
 train_root, eval_root = map(Path, sys.argv[1:3])
-train_mask_types = [item.strip() for item in sys.argv[3].split(",") if item.strip()]
-eval_mask_types = [item.strip() for item in sys.argv[4].split(",") if item.strip()]
-n_obs_steps = int(sys.argv[5])
-horizon = int(sys.argv[6])
-if not train_mask_types or not eval_mask_types:
-    raise SystemExit("TRAIN_MASK_TYPES and EVAL_MASK_TYPES must each contain at least one mask type")
+
+def parse_mask_types(value, name):
+    items = [item.strip() for item in value.split(",")]
+    if not items or any(not item for item in items):
+        raise SystemExit(f"{name} must contain one or more non-empty comma-separated mask types")
+    return items
+
+train_mask_types = parse_mask_types(sys.argv[3], "TRAIN_MASK_TYPES")
+eval_mask_types = parse_mask_types(sys.argv[4], "EVAL_MASK_TYPES")
+data_augmentation = sys.argv[5] == "true"
+n_obs_steps = int(sys.argv[6])
+horizon = int(sys.argv[7])
 expected_mask_types = {"train": train_mask_types, "eval": eval_mask_types}
+expected_assign_mode = "one_demo_multi_mask" if data_augmentation else "composition"
+expected_scope = "all_source_episodes" if data_augmentation else "per_task"
 expected_indices = list(range(1 - n_obs_steps, horizon - n_obs_steps + 1))
 payloads = {}
 for split, root in (("train", train_root), ("eval", eval_root)):
@@ -219,14 +227,30 @@ for split, root in (("train", train_root), ("eval", eval_root)):
             f"{path}: expected mask_types={expected_mask_types[split]!r}, "
             f"got {data.get('mask_types')!r}"
         )
-    if (
-        data.get("mask_assign_mode") == "composition"
-        and data.get("mask_composition_scope") != "per_task"
-    ):
+    if data.get("mask_assign_mode") != expected_assign_mode:
         raise SystemExit(
-            f"{path}: composition masks must be assigned per task; "
-            f"got mask_composition_scope={data.get('mask_composition_scope')!r}"
+            f"{path}: DATA_AUGMENTATION={str(data_augmentation).lower()} requires "
+            f"mask_assign_mode={expected_assign_mode!r}, got {data.get('mask_assign_mode')!r}"
         )
+    if data.get("mask_composition_scope") != expected_scope:
+        raise SystemExit(
+            f"{path}: expected mask_composition_scope={expected_scope!r}, "
+            f"got {data.get('mask_composition_scope')!r}"
+        )
+    manifest_data_augmentation = data.get("data_augmentation")
+    if manifest_data_augmentation is not None and manifest_data_augmentation != data_augmentation:
+        raise SystemExit(
+            f"{path}: expected data_augmentation={data_augmentation!r}, "
+            f"got {manifest_data_augmentation!r}"
+        )
+    source_count = data.get("source_episode_count")
+    expanded_count = data.get("expanded_episode_count")
+    if isinstance(source_count, int) and isinstance(expanded_count, int):
+        expected_count = source_count * len(expected_mask_types[split]) if data_augmentation else source_count
+        if expanded_count != expected_count:
+            raise SystemExit(
+                f"{path}: expected expanded_episode_count={expected_count}, got {expanded_count}"
+            )
     payloads[split] = data
 train_source_root = payloads["train"].get("source_root")
 eval_source_root = payloads["eval"].get("source_root")
@@ -245,7 +269,7 @@ if same_source:
     )
     if overlap:
         raise SystemExit(f"train/eval source leakage: {sorted(overlap)}")
-' "${DATASET_ROOT}" "${MAM_EVAL_DATASET_ROOT}" "${TRAIN_MASK_TYPES}" "${EVAL_MASK_TYPES}" "${N_OBS_STEPS}" "${HORIZON}"
+' "${DATASET_ROOT}" "${MAM_EVAL_DATASET_ROOT}" "${TRAIN_MASK_TYPES}" "${EVAL_MASK_TYPES}" "${DATA_AUGMENTATION}" "${N_OBS_STEPS}" "${HORIZON}"
 
   if [[ "${ENABLE_EVAL}" == "true" ]]; then
     python -c '
@@ -302,7 +326,7 @@ train_cmd=(
 echo "MAM dataset: ${DATASET_ROOT}"
 echo "MAM eval dataset: ${MAM_EVAL_DATASET_ROOT}"
 echo "Denoiser: ${DENOISER_TYPE}"
-echo "Mask: train_types=${TRAIN_MASK_TYPES}, eval_types=${EVAL_MASK_TYPES}, loss=${MASK_LOSS_MODE}, known_weight=${MASK_KNOWN_REGION_WEIGHT}, inpainting=${MASK_INPAINTING}"
+echo "Mask: train_types=${TRAIN_MASK_TYPES}, eval_types=${EVAL_MASK_TYPES}, data_augmentation=${DATA_AUGMENTATION}, loss=${MASK_LOSS_MODE}, known_weight=${MASK_KNOWN_REGION_WEIGHT}, inpainting=${MASK_INPAINTING}"
 echo "STPM paths: ${STPM_PATHS}"
 if [[ "${DRY_RUN}" == "true" ]]; then
   printf "%q " "${train_cmd[@]}"

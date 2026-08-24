@@ -132,7 +132,7 @@ uv run python scripts/libero/data/convert_libero_absolute_to_mam.py \
   --overwrite
 ```
 
-实际输出为 `libero10_mam_v3_train` 和 `libero10_mam_v3_eval`。无法通过真实闭环回放的 source episode 会被显式排除；当前 v3 全量审计保留 485 条，按 task 固定抽取 5 条 eval，得到 435 条 train 和 50 条 eval。使用多个 mask type 时，episode 数会乘以 mask type 数量，但 train/eval 的 source episode 仍严格隔离。
+实际输出为 `libero10_mam_v3_train` 和 `libero10_mam_v3_eval`。无法通过真实闭环回放的 source episode 会被显式排除；当前 v3 全量审计保留 485 条，按 task 固定抽取 5 条 eval，得到 435 条 train 和 50 条 eval。启用 data augmentation 且使用多个 mask type 时，episode 数会乘以 mask type 数量，但 train/eval 的 source episode 仍严格隔离。
 
 当前 mask 语义与 ManiSkill MAM 对齐：
 
@@ -150,19 +150,40 @@ uv run python scripts/libero/data/convert_libero_absolute_to_mam.py \
 ```bash
 # 每条 source episode 为每种 mask 各复制一次。
 --mask-types=pose,points,3D_points,random_mask,mix0 \
---mask-assign-mode=one_demo_multi_mask \
+--data-augmentation=true \
 --retain-ratio=0.2
 
 # 每条 source episode 只使用一种 mask，并在每个 task 内按给定比例分配。
 --mask-types=pose,points,3D_points,random_mask,mix0 \
---mask-assign-mode=composition \
+--data-augmentation=false \
 --mask-composition=0.2,0.2,0.2,0.2,0.2 \
 --retain-ratio=0.2
 ```
 
 训练 mixed 数据集时设置与 manifest 顺序一致的
-`MASK_TYPES=pose,points,3D_points,random_mask,mix0`。若评估集使用
-`one_demo_multi_mask`，`EVAL_N_EPISODES` 需要包含展开后的 episode 数。
+`MASK_TYPES=pose,points,3D_points,random_mask,mix0` 和对应的
+`DATA_AUGMENTATION=true|false`。若评估集启用 data augmentation，
+`EVAL_N_EPISODES` 需要包含展开后的 episode 数。
+
+训练脚本中的默认 mask 列表示例为
+`pose,points,3D_points,random_mask,mix0`。可以分别覆盖训练集和评估集：
+
+```bash
+# 1 traj multi mask：500 条源轨迹展开为 2500 条训练轨迹。
+TRAIN_MASK_TYPES=pose,points,3D_points,random_mask,mix0 \
+EVAL_MASK_TYPES=random_mask \
+DATA_AUGMENTATION=true \
+bash scripts/libero/train/run_mam_libero10_conda.sh
+
+# composition：轨迹总数不变，每条轨迹只分配列表中的一种 mask。
+TRAIN_MASK_TYPES=pose,points,3D_points,random_mask,mix0 \
+EVAL_MASK_TYPES=random_mask \
+DATA_AUGMENTATION=false \
+bash scripts/libero/train/run_mam_libero10_conda.sh
+```
+
+训练脚本会核对预处理数据集 manifest 中的 mask 列表、扩增模式和展开后
+episode 数。训练集和评估集必须提前使用相同的 `--data-augmentation` 设置物化。
 
 #### 3.5 数据硬审计
 

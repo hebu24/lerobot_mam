@@ -53,7 +53,7 @@ if ! manifest_uses_per_task_composition "${TRAIN_ROOT}/meta/libero_pipeline.json
     --remask-existing-split \
     --train-mask-types="${TRAIN_MASK_TYPES}" \
     --train-retain-ratios="${TRAIN_RETAIN_RATIOS}" \
-    --train-mask-assign-mode=composition \
+    --data-augmentation=false \
     --train-mask-composition="${TRAIN_MASK_COMPOSITION}" \
     --n-obs-steps=2 \
     --horizon=32 \
@@ -73,7 +73,7 @@ if ! manifest_uses_per_task_composition "${EVAL_ROOT}/meta/libero_pipeline.json"
     --remask-existing-split \
     --eval-mask-types="${EVAL_MASK_TYPES}" \
     --eval-retain-ratios="${EVAL_RETAIN_RATIOS}" \
-    --eval-mask-assign-mode=composition \
+    --data-augmentation=false \
     --eval-mask-composition="${EVAL_MASK_COMPOSITION}" \
     --n-obs-steps=2 \
     --horizon=32 \
@@ -92,6 +92,7 @@ export MAM_EVAL_DATASET_REPO_ID="${EVAL_REPO_ID}"
 export MAM_EVAL_DATASET_ROOT="${EVAL_ROOT}"
 export TRAIN_MASK_TYPES
 export EVAL_MASK_TYPES
+export DATA_AUGMENTATION=false
 export STPM_BASE_DIR=outputs/train
 export STPM_NAME_PREFIX=stpm_libero10_v3_large_d512_l4_task
 
