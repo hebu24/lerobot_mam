@@ -62,6 +62,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reference-length-root", type=Path, default=DEFAULT_REFERENCE_ROOT)
     parser.add_argument("--suite", default="libero_10")
     parser.add_argument("--task-ids", default="0,1,2,3,4,5,6,7,8,9")
+    parser.add_argument(
+        "--init-state-mode",
+        choices=("native_seed", "official_pruned"),
+        default="native_seed",
+        help=(
+            "native_seed samples LIBERO resets from --start-seed; official_pruned walks the "
+            "official per-task .pruned_init states in ascending id order."
+        ),
+    )
+    parser.add_argument(
+        "--start-init-state-id",
+        type=int,
+        default=0,
+        help="First official .pruned_init id to try in official_pruned mode.",
+    )
+    parser.add_argument(
+        "--official-init-state-count",
+        type=int,
+        default=50,
+        help="Number of official .pruned_init candidates available per task.",
+    )
     parser.add_argument("--episodes-per-task", type=int, default=10)
     parser.add_argument("--max-attempts-per-task", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=4)
@@ -88,6 +109,15 @@ def parse_args() -> argparse.Namespace:
         help="Local CLIP tokenizer directory. Auto-detected from HF_HOME when omitted.",
     )
     parser.add_argument(
+        "--min-trajectory-steps",
+        type=int,
+        default=None,
+        help=(
+            "Optional uniform accepted-length floor. By default the per-task minimum length "
+            "from --reference-length-root is used."
+        ),
+    )
+    parser.add_argument(
         "--max-trajectory-steps",
         type=int,
         default=None,
@@ -109,7 +139,7 @@ def _task_ids(text: str) -> list[int]:
     return values
 
 
-def _reference_length_limits(root: Path, task_ids: list[int]) -> dict[int, int]:
+def _reference_length_ranges(root: Path, task_ids: list[int]) -> dict[int, tuple[int, int]]:
     episode_paths = sorted((root / "meta" / "episodes").glob("**/*.parquet"))
     if not episode_paths:
         raise FileNotFoundError(f"No episode metadata found under {root}.")
@@ -119,13 +149,13 @@ def _reference_length_limits(root: Path, task_ids: list[int]) -> dict[int, int]:
         columns = set(table.column_names)
         task_key = "libero/task_id" if "libero/task_id" in columns else "task_id"
         rows.extend(table.select(["length", task_key]).to_pylist())
-    limits: dict[int, int] = {}
+    ranges: dict[int, tuple[int, int]] = {}
     for task_id in task_ids:
         lengths = [int(row["length"]) for row in rows if int(row[task_key]) == task_id]
         if not lengths:
             raise ValueError(f"Reference dataset {root} has no trajectories for task {task_id}.")
-        limits[task_id] = max(lengths)
-    return limits
+        ranges[task_id] = (min(lengths), max(lengths))
+    return ranges
 
 
 def _find_tokenizer_path(explicit: Path | None) -> Path:
@@ -170,6 +200,8 @@ def _rollout_batch(
     task_suite: Any,
     task_id: int,
     rollout_seeds: list[int],
+    init_state_ids: list[int] | None,
+    min_accepted_steps: int,
     max_accepted_steps: int,
     policy: Any,
     env_cfg: LiberoEnvConfig,
@@ -181,8 +213,10 @@ def _rollout_batch(
     if not rollout_seeds:
         raise ValueError("A rollout batch must contain at least one seed.")
     batch_size = len(rollout_seeds)
+    if init_state_ids is not None and len(init_state_ids) != batch_size:
+        raise ValueError("init_state_ids and rollout_seeds must have the same length.")
 
-    def make_env_fn():
+    def make_env_fn(init_state_id: int | None):
         def make_single_env() -> LiberoEnv:
             return LiberoEnv(
                 task_suite=task_suite,
@@ -192,15 +226,20 @@ def _rollout_batch(
                 obs_type=env_cfg.obs_type,
                 observation_height=env_cfg.observation_height,
                 observation_width=env_cfg.observation_width,
-                init_states=False,
+                init_states=init_state_id is not None,
+                init_state_id=init_state_id,
                 n_envs=batch_size,
-                num_steps_wait=0,
+                num_steps_wait=5 if init_state_id is not None else 0,
+                episode_length=600 if init_state_id is not None else None,
                 control_mode="absolute",
             )
 
         return make_single_env
 
-    env = gym.vector.SyncVectorEnv([make_env_fn() for _ in rollout_seeds])
+    selected_init_state_ids = init_state_ids or [None] * batch_size
+    env = gym.vector.SyncVectorEnv(
+        [make_env_fn(init_state_id) for init_state_id in selected_init_state_ids]
+    )
     states: list[list[np.ndarray]] = [[] for _ in range(batch_size)]
     images: list[list[np.ndarray]] = [[] for _ in range(batch_size)]
     wrist_images: list[list[np.ndarray]] = [[] for _ in range(batch_size)]
@@ -268,9 +307,12 @@ def _rollout_batch(
                 for index in np.flatnonzero(active):
                     if step_successes[index]:
                         successes[index] = True
-                        reasons[index] = (
-                            "success" if len(actions[index]) <= max_accepted_steps else "overlong_success"
-                        )
+                        if len(actions[index]) < min_accepted_steps:
+                            reasons[index] = "too_short_success"
+                        elif len(actions[index]) > max_accepted_steps:
+                            reasons[index] = "overlong_success"
+                        else:
+                            reasons[index] = "success"
                         active[index] = False
                     elif step_done[index]:
                         reasons[index] = "terminated_without_success"
@@ -290,14 +332,14 @@ def _rollout_batch(
             "task_id": task_id,
             "task_name": task.name,
             "task_description": task.language,
-            # Preserve the legacy integer field while making its meaning
-            # explicit: for native resets the seed uniquely identifies the
-            # captured initial state.
-            "init_state_id": rollout_seeds[index],
-            "init_state_source": "native_seed",
+            "init_state_id": (
+                rollout_seeds[index] if init_state_ids is None else int(init_state_ids[index])
+            ),
+            "init_state_source": "native_seed" if init_state_ids is None else "official_pruned",
             "init_state": np.asarray(init_states[index], dtype=np.float64).reshape(-1).tolist(),
             "rollout_seed": rollout_seeds[index],
             "length": len(actions[index]),
+            "min_accepted_steps": min_accepted_steps,
             "max_accepted_steps": max_accepted_steps,
             "success": bool(successes[index]),
             "reason": reasons[index],
@@ -324,7 +366,7 @@ def _staged_metadata(staging_root: Path, task_id: int) -> list[tuple[Path, dict[
     return result
 
 
-def _attempted_rollout_seeds(path: Path, task_id: int) -> set[int]:
+def _attempted_values(path: Path, task_id: int, key: str) -> set[int]:
     if not path.is_file():
         return set()
     attempted = set()
@@ -336,7 +378,7 @@ def _attempted_rollout_seeds(path: Path, task_id: int) -> set[int]:
         except json.JSONDecodeError as exc:
             raise ValueError(f"Invalid attempt log JSON at {path}:{line_number}") from exc
         if int(row["task_id"]) == task_id:
-            attempted.add(int(row["rollout_seed"]))
+            attempted.add(int(row[key]))
     return attempted
 
 
@@ -359,7 +401,11 @@ def _write_staged_trajectory(
     temporary_json.replace(stem.with_suffix(".json"))
 
 
-def collect(args: argparse.Namespace, task_ids: list[int], limits: dict[int, int]) -> Path:
+def collect(
+    args: argparse.Namespace,
+    task_ids: list[int],
+    ranges: dict[int, tuple[int, int]],
+) -> Path:
     staging_root = args.staging_root or args.output_root.with_name(f"{args.output_root.name}_staging")
     staging_root.mkdir(parents=True, exist_ok=True)
     checkpoint = args.checkpoint.resolve()
@@ -399,37 +445,67 @@ def collect(args: argparse.Namespace, task_ids: list[int], limits: dict[int, int
         staged = _staged_metadata(staging_root, task_id)
         if len(staged) > args.episodes_per_task:
             raise ValueError(f"Staging has too many task {task_id} episodes: {len(staged)}")
-        accepted_seeds = {int(metadata["rollout_seed"]) for _, metadata in staged}
-        attempted_seeds = _attempted_rollout_seeds(attempt_log_path, task_id)
-        if accepted_seeds - attempted_seeds:
+        attempt_key = "init_state_id" if args.init_state_mode == "official_pruned" else "rollout_seed"
+        accepted_values = {int(metadata[attempt_key]) for _, metadata in staged}
+        attempted_values = _attempted_values(attempt_log_path, task_id, attempt_key)
+        if accepted_values - attempted_values:
             raise ValueError(
-                f"Task {task_id} staging contains accepted seeds missing from attempts.jsonl: "
-                f"{sorted(accepted_seeds - attempted_seeds)}"
+                f"Task {task_id} staging contains accepted {attempt_key}s missing from attempts.jsonl: "
+                f"{sorted(accepted_values - attempted_values)}"
             )
-        if any(seed < args.start_seed for seed in attempted_seeds):
-            raise ValueError(f"Task {task_id} attempt log contains seeds below start seed {args.start_seed}.")
-        next_seed = max(attempted_seeds, default=args.start_seed - 1) + 1
+        if args.init_state_mode == "official_pruned":
+            if any(
+                value < args.start_init_state_id or value >= args.official_init_state_count
+                for value in attempted_values
+            ):
+                raise ValueError(
+                    f"Task {task_id} attempt log contains official init-state ids outside "
+                    f"[{args.start_init_state_id}, {args.official_init_state_count - 1}]."
+                )
+            next_value = max(attempted_values, default=args.start_init_state_id - 1) + 1
+        else:
+            if any(seed < args.start_seed for seed in attempted_values):
+                raise ValueError(
+                    f"Task {task_id} attempt log contains seeds below start seed {args.start_seed}."
+                )
+            next_value = max(attempted_values, default=args.start_seed - 1) + 1
+        minimum, maximum = ranges[task_id]
 
         logging.info(
-            "Task %d: resume=%d target=%d length_limit=%d next_seed=%d",
+            "Task %d: resume=%d target=%d length_range=[%d,%d] next_%s=%d",
             task_id,
             len(staged),
             args.episodes_per_task,
-            limits[task_id],
-            next_seed,
+            minimum,
+            maximum,
+            attempt_key,
+            next_value,
         )
         attempts = 0
         while len(staged) < args.episodes_per_task and attempts < args.max_attempts_per_task:
+            if args.init_state_mode == "official_pruned" and next_value >= args.official_init_state_count:
+                break
             batch_count = min(
                 args.batch_size,
                 args.max_attempts_per_task - attempts,
             )
-            batch_seeds = list(range(next_seed, next_seed + batch_count))
+            if args.init_state_mode == "official_pruned":
+                batch_count = min(batch_count, args.official_init_state_count - next_value)
+                batch_init_state_ids = list(range(next_value, next_value + batch_count))
+                batch_seeds = [
+                    args.start_seed + task_id * args.official_init_state_count + init_state_id
+                    for init_state_id in batch_init_state_ids
+                ]
+            else:
+                batch_init_state_ids = None
+                batch_seeds = list(range(next_value, next_value + batch_count))
             batch_results = _rollout_batch(
                 task_suite=task_suite,
                 task_id=task_id,
                 rollout_seeds=batch_seeds,
-                max_accepted_steps=limits[task_id],
+                init_state_ids=batch_init_state_ids,
+                min_accepted_steps=minimum,
+                max_accepted_steps=maximum,
                 policy=policy,
                 env_cfg=env_cfg,
                 env_preprocessor=env_preprocessor,
@@ -438,14 +514,15 @@ def collect(args: argparse.Namespace, task_ids: list[int], limits: dict[int, int
                 postprocessor=postprocessor,
             )
             attempts += batch_count
-            next_seed += batch_count
+            next_value += batch_count
             for trajectory, metadata in batch_results:
                 with attempt_log_path.open("a", encoding="utf-8") as file:
                     file.write(json.dumps(metadata, sort_keys=True) + "\n")
                 logging.info(
-                    "Task %d attempt %d seed=%d length=%d result=%s",
+                    "Task %d attempt %d init_state_id=%d seed=%d length=%d result=%s",
                     task_id,
                     attempts,
+                    metadata["init_state_id"],
                     metadata["rollout_seed"],
                     metadata["length"],
                     metadata["reason"],
@@ -458,8 +535,8 @@ def collect(args: argparse.Namespace, task_ids: list[int], limits: dict[int, int
         if len(staged) != args.episodes_per_task:
             raise RuntimeError(
                 f"Task {task_id}: collected {len(staged)}/{args.episodes_per_task} successful "
-                f"trajectories after {attempts} new attempts. Re-run to resume or increase "
-                "--max-attempts-per-task."
+                f"length-filtered trajectories after {attempts} new attempts. Re-run to resume; "
+                "official_pruned has at most 50 candidates per task."
             )
     return staging_root
 
@@ -470,6 +547,7 @@ def _patch_episode_metadata(root: Path, rows: dict[int, dict[str, Any]]) -> None
         "libero/task_id",
         "libero/task_name",
         "libero/init_state_id",
+        "libero/init_state_source",
         "libero/init_state",
         "libero/rollout_seed",
         "libero/policy_checkpoint",
@@ -488,7 +566,7 @@ def materialize(
     args: argparse.Namespace,
     staging_root: Path,
     task_ids: list[int],
-    limits: dict[int, int],
+    ranges: dict[int, tuple[int, int]],
 ) -> None:
     staged = [item for task_id in task_ids for item in _staged_metadata(staging_root, task_id)]
     expected = len(task_ids) * args.episodes_per_task
@@ -558,6 +636,7 @@ def materialize(
             "libero/task_id": int(metadata["task_id"]),
             "libero/task_name": str(metadata["task_name"]),
             "libero/init_state_id": int(metadata["init_state_id"]),
+            "libero/init_state_source": str(metadata["init_state_source"]),
             "libero/init_state": metadata["init_state"],
             "libero/rollout_seed": int(metadata["rollout_seed"]),
             "libero/policy_checkpoint": str(args.checkpoint.resolve()),
@@ -565,6 +644,7 @@ def materialize(
         }
     dataset.finalize()
     _patch_episode_metadata(args.output_root, episode_rows)
+    official_mode = args.init_state_mode == "official_pruned"
     write_libero_pipeline_manifest(
         args.output_root,
         {
@@ -576,17 +656,28 @@ def materialize(
             "state_representation": LIBERO_STATE_14D,
             "observation_materialization": LIBERO_CLOSED_LOOP_ABSOLUTE_MATERIALIZATION,
             "relative_action_ready": True,
-            "collection_method": "seeded_dp_closed_loop_rollout",
+            "collection_method": (
+                "official_pruned_init_dp_closed_loop_rollout"
+                if official_mode
+                else "seeded_dp_closed_loop_rollout"
+            ),
             "suite": args.suite,
             "task_ids": task_ids,
             "episodes_per_task": args.episodes_per_task,
             "episode_count": expected,
             "source_episode_ids": list(range(expected)),
             "source_policy_checkpoint": str(args.checkpoint.resolve()),
-            "collection_protocol": "lpb_native_seeded_reset",
+            "collection_protocol": (
+                "libero_official_pruned_init" if official_mode else "lpb_native_seeded_reset"
+            ),
             "test_start_seed": args.start_seed,
             "collection_seed": args.start_seed,
-            "length_filter_by_task": {str(key): value for key, value in limits.items()},
+            "minimum_length_filter_by_task": {
+                str(key): value[0] for key, value in ranges.items()
+            },
+            "length_filter_by_task": {str(key): value[1] for key, value in ranges.items()},
+            "official_init_state_id_start": args.start_init_state_id if official_mode else None,
+            "official_init_state_count": args.official_init_state_count if official_mode else None,
             "reference_length_root": str(args.reference_length_root.resolve()),
             "staging_root": str(staging_root.resolve()),
             "image_size": [args.height, args.width],
@@ -608,20 +699,43 @@ def main() -> None:
         or args.image_writer_threads < 0
     ):
         raise ValueError("Episode, attempt, and batch counts must be positive; threads cannot be negative.")
-    if args.start_seed < 50:
+    if args.init_state_mode == "native_seed" and args.start_seed < 50:
         raise ValueError("--start-seed must be at least 50 and must not overlap training seeds 0..49.")
-    if args.max_trajectory_steps is None:
-        limits = _reference_length_limits(args.reference_length_root, task_ids)
-    else:
-        if args.max_trajectory_steps <= 0:
-            raise ValueError("--max-trajectory-steps must be positive.")
-        limits = dict.fromkeys(task_ids, args.max_trajectory_steps)
+    if args.start_seed < 0:
+        raise ValueError("--start-seed must be non-negative.")
+    if args.init_state_mode == "official_pruned":
+        if not (0 <= args.start_init_state_id < args.official_init_state_count <= 50):
+            raise ValueError(
+                "official_pruned requires 0 <= --start-init-state-id "
+                "< --official-init-state-count <= 50."
+            )
+        available = args.official_init_state_count - args.start_init_state_id
+        if args.episodes_per_task > available:
+            raise ValueError(
+                f"Requested {args.episodes_per_task} episodes/task but only {available} official "
+                "init-state candidates are enabled."
+            )
+
+    reference_ranges = _reference_length_ranges(args.reference_length_root, task_ids)
+    ranges = {
+        task_id: (
+            args.min_trajectory_steps
+            if args.min_trajectory_steps is not None
+            else reference_ranges[task_id][0],
+            args.max_trajectory_steps
+            if args.max_trajectory_steps is not None
+            else reference_ranges[task_id][1],
+        )
+        for task_id in task_ids
+    }
+    if any(minimum <= 0 or maximum <= 0 or minimum > maximum for minimum, maximum in ranges.values()):
+        raise ValueError(f"Invalid accepted trajectory length ranges: {ranges}")
 
     staging_root = args.staging_root or args.output_root.with_name(f"{args.output_root.name}_staging")
     if not args.materialize_only:
-        staging_root = collect(args, task_ids, limits)
+        staging_root = collect(args, task_ids, ranges)
     if not args.collect_only:
-        materialize(args, staging_root, task_ids, limits)
+        materialize(args, staging_root, task_ids, ranges)
 
 
 if __name__ == "__main__":

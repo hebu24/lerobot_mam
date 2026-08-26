@@ -19,6 +19,7 @@ from lerobot.policies.mam.processor_mam import (
     MAM_MAS_ACTION_ABSOLUTE,
     MAM_MAS_ACTION_MASK,
     MAM_PROGRESS,
+    MAM_SC_CONDITION,
     MAM_SHORT_WINDOW,
     MAM_SHORT_WINDOW_MASK,
     make_mam_pre_post_processors,
@@ -60,6 +61,10 @@ def _make_config(denoiser_type: str = "unet") -> MamConfig:
 def _make_stats() -> dict:
     return {
         ACTION: {"min": torch.full((7,), -1.0), "max": torch.full((7,), 1.0)},
+        MAM_MAS_ACTION_ABSOLUTE: {
+            "min": torch.full((7,), -1.0),
+            "max": torch.full((7,), 1.0),
+        },
         OBS_STATE: {"min": torch.full((6,), -1.0), "max": torch.full((6,), 1.0)},
         OBS_ENV_STATE: {"min": torch.full((1,), -1.0), "max": torch.full((1,), 1.0)},
     }
@@ -87,6 +92,53 @@ def test_mam_config_covers_every_observation_window_and_requires_relative_action
 
     with pytest.raises(ValueError, match="use_relative_actions=True"):
         MamConfig(use_relative_actions=False)
+
+
+def test_sc_config_samples_enough_context_for_the_complete_episode():
+    cfg = _make_config()
+    cfg.use_sc = True
+    cfg.sc_max_episode_steps = 5
+
+    assert cfg.mam_delta_indices == list(range(-4, 5))
+
+
+def test_sc_processor_builds_one_padded_episode_condition_for_every_observation():
+    cfg = _make_config()
+    cfg.use_sc = True
+    cfg.sc_max_episode_steps = 5
+    preprocessor, _ = make_mam_pre_post_processors(cfg, _make_stats())
+
+    mas_absolute = torch.zeros(1, 9, 7)
+    mas_absolute[0, 2, 0] = 0.1
+    mas_absolute[0, 3, 0] = 0.2
+    mas_absolute[0, 4, 0] = 0.3
+    mas_mask = torch.zeros_like(mas_absolute)
+    mas_mask[0, 2:5, 0] = 1.0
+    padding = torch.tensor([[True, True, False, False, False, True, True, True, True]])
+    batch = {
+        OBS_STATE: torch.zeros(1, 2, 6),
+        OBS_ENV_STATE: torch.zeros(1, 2, 1),
+        ACTION: torch.zeros(1, 16, 7),
+        MAM_MAS_ACTION_ABSOLUTE: mas_absolute,
+        MAM_MAS_ACTION_MASK: mas_mask,
+        MAM_PROGRESS: torch.zeros(1, 9, 1),
+        f"{MAM_MAS_ACTION_ABSOLUTE}_is_pad": padding,
+        "action_is_pad": torch.zeros(1, 16, dtype=torch.bool),
+    }
+
+    processed = preprocessor(batch)
+
+    expected = torch.zeros(1, 2, 5, 7)
+    expected[:, :, 0, 0] = 0.1
+    expected[:, :, 1, 0] = 0.2
+    expected[:, :, 2, 0] = 0.3
+    torch.testing.assert_close(processed[MAM_SC_CONDITION], expected.flatten(start_dim=2))
+    assert MAM_LONG_WINDOW not in processed
+    assert MAM_SHORT_WINDOW not in processed
+
+    policy = MamPolicy(cfg)
+    loss, _ = policy(processed)
+    assert torch.isfinite(loss)
 
 
 def test_mam_processor_normalizes_relative_actions_before_masking():

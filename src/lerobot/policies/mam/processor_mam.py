@@ -42,6 +42,7 @@ MAM_LONG_WINDOW_MASK = "mam.mas_long_window_mask"
 MAM_SHORT_WINDOW = "mam.mas_short_window"
 MAM_SHORT_WINDOW_MASK = "mam.mas_short_window_mask"
 MAM_ACTION_MASK = "mam.action_mask"
+MAM_SC_CONDITION = "mam.sc_condition"
 
 
 def mam_batch_to_transition(batch: dict[str, Any]) -> EnvTransition:
@@ -94,6 +95,7 @@ class MamFeaturesProcessorStep(ProcessorStep):
     """Build MAM relative/normalized conditioning windows before model forward."""
 
     action_stats: dict[str, Any] | None = None
+    sc_action_stats: dict[str, Any] | None = None
     n_obs_steps: int = 2
     mas_long_backward_length: int = 0
     mas_long_forward_length: int = 16
@@ -101,10 +103,13 @@ class MamFeaturesProcessorStep(ProcessorStep):
     mam_delta_start: int = 0
     action_delta_start: int = -1
     use_relative_actions: bool = True
+    use_sc: bool = False
+    sc_max_episode_steps: int = 600
     eps: float = 1e-8
 
     def __post_init__(self):
         self._tensor_action_stats = None
+        self._tensor_sc_action_stats = None
         if self.action_stats is not None:
             self._tensor_action_stats = {
                 key: torch.as_tensor(value, dtype=torch.float32)
@@ -113,6 +118,56 @@ class MamFeaturesProcessorStep(ProcessorStep):
             }
             if set(self._tensor_action_stats) != {"min", "max"}:
                 raise ValueError("MAM action stats must contain both min and max.")
+        if self.sc_action_stats is not None:
+            self._tensor_sc_action_stats = {
+                key: torch.as_tensor(value, dtype=torch.float32)
+                for key, value in self.sc_action_stats.items()
+                if key in {"min", "max"}
+            }
+            if set(self._tensor_sc_action_stats) != {"min", "max"}:
+                raise ValueError("SC absolute-action stats must contain both min and max.")
+
+    def _build_sc_condition(
+        self,
+        mas_abs: Tensor,
+        mas_mask: Tensor,
+        padding: Tensor | None,
+        n_obs_steps: int,
+    ) -> Tensor:
+        if self._tensor_sc_action_stats is None:
+            raise ValueError("SC features require mam.mas_action_absolute stats with min/max.")
+        if padding is not None and padding.shape != mas_abs.shape[:2]:
+            raise ValueError(
+                f"Expected SC padding shape {tuple(mas_abs.shape[:2])}, got {tuple(padding.shape)}."
+            )
+
+        normalized = _normalize_with_action_stats(
+            mas_abs,
+            self._tensor_sc_action_stats,
+            eps=self.eps,
+        )
+        masks = mas_mask.to(device=normalized.device, dtype=normalized.dtype)
+        sc = normalized.new_zeros(
+            (normalized.shape[0], self.sc_max_episode_steps, normalized.shape[-1])
+        )
+        for batch_index in range(normalized.shape[0]):
+            valid = (
+                torch.ones(normalized.shape[1], device=normalized.device, dtype=torch.bool)
+                if padding is None
+                else ~padding[batch_index].to(device=normalized.device, dtype=torch.bool)
+            )
+            episode_values = normalized[batch_index, valid]
+            episode_masks = masks[batch_index, valid]
+            episode_length = int(episode_values.shape[0])
+            if episode_length > self.sc_max_episode_steps:
+                raise ValueError(
+                    f"SC episode length {episode_length} exceeds "
+                    f"sc_max_episode_steps={self.sc_max_episode_steps}."
+                )
+            sc[batch_index, :episode_length] = episode_values * episode_masks
+
+        flattened = sc.flatten(start_dim=1)
+        return flattened[:, None, :].expand(-1, n_obs_steps, -1)
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         observation = transition.get(TransitionKey.OBSERVATION)
@@ -160,6 +215,18 @@ class MamFeaturesProcessorStep(ProcessorStep):
             raise ValueError(
                 f"MAM batch size {mas_abs.shape[0]} does not match state batch size {anchor_states.shape[0]}."
             )
+
+        if self.use_sc:
+            complementary = transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}
+            padding = complementary.get(f"{MAM_MAS_ACTION_ABSOLUTE}_is_pad")
+            new_observation[MAM_SC_CONDITION] = self._build_sc_condition(
+                mas_abs,
+                mas_mask,
+                padding,
+                self.n_obs_steps,
+            )
+            new_transition[TransitionKey.OBSERVATION] = new_observation
+            return new_transition
 
         mas_by_observation = mas_abs[:, None, :, :].expand(-1, self.n_obs_steps, -1, -1)
         if self.use_relative_actions:
@@ -228,13 +295,18 @@ class MamFeaturesProcessorStep(ProcessorStep):
             "mam_delta_start": self.mam_delta_start,
             "action_delta_start": self.action_delta_start,
             "use_relative_actions": self.use_relative_actions,
+            "use_sc": self.use_sc,
+            "sc_max_episode_steps": self.sc_max_episode_steps,
             "eps": self.eps,
         }
 
     def state_dict(self) -> dict[str, Tensor]:
-        if self._tensor_action_stats is None:
-            return {}
-        return {f"action.{key}": value for key, value in self._tensor_action_stats.items()}
+        state = {}
+        if self._tensor_action_stats is not None:
+            state.update({f"action.{key}": value for key, value in self._tensor_action_stats.items()})
+        if self._tensor_sc_action_stats is not None:
+            state.update({f"sc_action.{key}": value for key, value in self._tensor_sc_action_stats.items()})
+        return state
 
     def load_state_dict(self, state: dict[str, Tensor]) -> None:
         loaded = {
@@ -242,11 +314,21 @@ class MamFeaturesProcessorStep(ProcessorStep):
             for key, value in state.items()
             if key.startswith("action.")
         }
+        loaded_sc = {
+            key.removeprefix("sc_action."): value.to(dtype=torch.float32)
+            for key, value in state.items()
+            if key.startswith("sc_action.")
+        }
         self._tensor_action_stats = loaded or None
+        self._tensor_sc_action_stats = loaded_sc or None
         if loaded and set(loaded) != {"min", "max"}:
             raise ValueError("Saved MAM action stats must contain both min and max.")
+        if loaded_sc and set(loaded_sc) != {"min", "max"}:
+            raise ValueError("Saved SC absolute-action stats must contain both min and max.")
         if loaded:
             self.action_stats = loaded
+        if loaded_sc:
+            self.sc_action_stats = loaded_sc
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -262,12 +344,18 @@ def make_mam_pre_post_processors(
     PolicyProcessorPipeline[PolicyAction | dict[str, Any], PolicyAction],
 ]:
     action_stats = None if dataset_stats is None else dataset_stats.get(ACTION)
+    sc_action_stats = (
+        None
+        if dataset_stats is None or not config.use_sc
+        else dataset_stats.get(MAM_MAS_ACTION_ABSOLUTE)
+    )
     input_steps = [
         RenameObservationsProcessorStep(rename_map={}),
         AddBatchDimensionProcessorStep(),
         DeviceProcessorStep(device=config.device),
         MamFeaturesProcessorStep(
             action_stats=action_stats,
+            sc_action_stats=sc_action_stats,
             n_obs_steps=config.n_obs_steps,
             mas_long_backward_length=config.mas_long_backward_length,
             mas_long_forward_length=config.mas_long_forward_length,
@@ -275,6 +363,8 @@ def make_mam_pre_post_processors(
             mam_delta_start=config.mam_delta_indices[0],
             action_delta_start=config.action_delta_indices[0],
             use_relative_actions=config.use_relative_actions,
+            use_sc=config.use_sc,
+            sc_max_episode_steps=config.sc_max_episode_steps,
         ),
         NormalizerProcessorStep(
             features={**config.input_features, **config.output_features},

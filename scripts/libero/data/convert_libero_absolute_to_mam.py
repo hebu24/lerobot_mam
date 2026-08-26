@@ -695,6 +695,7 @@ def _patch_episode_metadata(root: Path, rows: dict[int, dict]) -> None:
             "retain_ratio",
             "mask_seq_len",
             "libero/init_state_id",
+            "libero/init_state_source",
             "libero/init_state",
             "libero/suite",
             "libero/task_id",
@@ -817,6 +818,7 @@ def _write_existing_split_with_new_masks(
                 "retain_ratio": mask_spec["retain_ratio"],
                 "mask_seq_len": mask_spec["mask_seq_len"],
                 "libero/init_state_id": int(_row_get(source_row, "libero/init_state_id", episode_id)),
+                "libero/init_state_source": _row_get(source_row, "libero/init_state_source"),
                 "libero/init_state": _as_float_list(_row_get(source_row, "libero/init_state")),
                 "libero/suite": _row_get(source_row, "libero/suite"),
                 "libero/task_id": _row_get(source_row, "libero/task_id"),
@@ -991,6 +993,7 @@ def _write_split(
             "libero/init_state_id",
             source_row.get("init_state_id", source_episode_id),
         )
+        init_state_source = _row_get(source_row, "libero/init_state_source")
         suite = _row_get(source_row, "libero/suite")
         task_id = _row_get(source_row, "libero/task_id")
         task_name = _row_get(source_row, "libero/task_name")
@@ -1032,6 +1035,9 @@ def _write_split(
                 "retain_ratio": mask_spec["retain_ratio"],
                 "mask_seq_len": mask_spec["mask_seq_len"],
                 "libero/init_state_id": int(init_state_id),
+                "libero/init_state_source": (
+                    None if init_state_source is None else str(init_state_source)
+                ),
                 "libero/init_state": init_state,
                 "libero/suite": None if suite is None else str(suite),
                 "libero/task_id": None if task_id is None else int(task_id),

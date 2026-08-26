@@ -26,6 +26,7 @@ from .processor_mam import (
     MAM_ACTION_MASK,
     MAM_LONG_WINDOW,
     MAM_LONG_WINDOW_MASK,
+    MAM_SC_CONDITION,
     MAM_SHORT_WINDOW,
     MAM_SHORT_WINDOW_MASK,
 )
@@ -164,13 +165,16 @@ class MamDiffusionModel(nn.Module):
         action_dim = config.action_feature.shape[0]
         self.mas_step_dim = action_dim + 1
         self.long_window_encoder = None
-        if config.mas_long_feature_dim > 0 and config.mas_long_window_horizon > 0:
+        if config.use_sc:
+            global_cond_dim += config.sc_max_episode_steps * action_dim
+        elif config.mas_long_feature_dim > 0 and config.mas_long_window_horizon > 0:
             self.long_window_encoder = MamLongWindowEncoder(
                 step_dim=self.mas_step_dim,
                 out_dim=config.mas_long_feature_dim,
             )
             global_cond_dim += config.mas_long_feature_dim
-        global_cond_dim += config.mas_short_window_horizon * self.mas_step_dim
+        if not config.use_sc:
+            global_cond_dim += config.mas_short_window_horizon * self.mas_step_dim
 
         self.language_encoder = DiffusionLanguageEncoder(config) if config.use_language_conditioning else None
         denoiser_global_cond_dim = global_cond_dim * config.n_obs_steps
@@ -222,6 +226,21 @@ class MamDiffusionModel(nn.Module):
             features.append(batch[OBS_ENV_STATE])
 
         state = batch[OBS_STATE]
+        if self.config.use_sc:
+            sc_condition = batch.get(MAM_SC_CONDITION)
+            expected_shape = (
+                batch_size,
+                n_obs_steps,
+                self.config.sc_max_episode_steps * self.config.action_feature.shape[0],
+            )
+            if sc_condition is None:
+                raise ValueError("SC baseline requires mam.sc_condition.")
+            if sc_condition.shape != expected_shape:
+                raise ValueError(
+                    f"Expected SC condition shape {expected_shape}, got {tuple(sc_condition.shape)}."
+                )
+            features.append(sc_condition)
+
         if self.long_window_encoder is not None:
             long_values = batch.get(MAM_LONG_WINDOW)
             long_masks = batch.get(MAM_LONG_WINDOW_MASK)
@@ -238,23 +257,24 @@ class MamDiffusionModel(nn.Module):
                 long_feature = self.long_window_encoder(long_values, long_masks)
             features.append(long_feature)
 
-        short_window = batch.get(MAM_SHORT_WINDOW)
-        if short_window is None:
-            short_dim = self.config.mas_short_window_horizon * self.mas_step_dim
-            short_feature = state.new_zeros((batch_size, n_obs_steps, short_dim))
-        else:
-            expected_shape = (
-                batch_size,
-                n_obs_steps,
-                self.config.mas_short_window_horizon,
-                self.mas_step_dim,
-            )
-            if short_window.shape != expected_shape:
-                raise ValueError(
-                    f"Expected MAM short window shape {expected_shape}, got {tuple(short_window.shape)}."
+        if not self.config.use_sc:
+            short_window = batch.get(MAM_SHORT_WINDOW)
+            if short_window is None:
+                short_dim = self.config.mas_short_window_horizon * self.mas_step_dim
+                short_feature = state.new_zeros((batch_size, n_obs_steps, short_dim))
+            else:
+                expected_shape = (
+                    batch_size,
+                    n_obs_steps,
+                    self.config.mas_short_window_horizon,
+                    self.mas_step_dim,
                 )
-            short_feature = short_window.reshape(batch_size, n_obs_steps, -1)
-        features.append(short_feature)
+                if short_window.shape != expected_shape:
+                    raise ValueError(
+                        f"Expected MAM short window shape {expected_shape}, got {tuple(short_window.shape)}."
+                    )
+                short_feature = short_window.reshape(batch_size, n_obs_steps, -1)
+            features.append(short_feature)
         global_cond = torch.cat(features, dim=-1).flatten(start_dim=1)
         if self.language_encoder is not None:
             language_cond = self.language_encoder(
@@ -405,9 +425,9 @@ class MamDiffusionModel(nn.Module):
 
         return _compute_mam_diffusion_loss(
             per_element_loss,
-            action_mask=batch.get(MAM_ACTION_MASK),
+            action_mask=None if self.config.use_sc else batch.get(MAM_ACTION_MASK),
             valid_mask=valid_mask,
-            loss_mode=self.config.loss_mode,
+            loss_mode="average" if self.config.use_sc else self.config.loss_mode,
             known_region_weight=self.config.loss_mask_area_weight,
         )
 
@@ -459,6 +479,7 @@ class MamPolicy(PreTrainedPolicy):
         for key in (
             MAM_LONG_WINDOW,
             MAM_LONG_WINDOW_MASK,
+            MAM_SC_CONDITION,
             MAM_SHORT_WINDOW,
             MAM_SHORT_WINDOW_MASK,
         ):

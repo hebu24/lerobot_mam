@@ -61,8 +61,30 @@ fi
 
 export DATASET_REPO_ID="${DATASET_REPO_ID:-local/libero10_mam_v3_unfiltered_train}"
 export DATASET_ROOT="${DATASET_ROOT:-outputs/datasets/libero10_mam_v3_unfiltered_train}"
-export MAM_EVAL_DATASET_REPO_ID="${MAM_EVAL_DATASET_REPO_ID:-local/libero10_mam_v3_unfiltered_eval}"
-export MAM_EVAL_DATASET_ROOT="${MAM_EVAL_DATASET_ROOT:-outputs/datasets/libero10_mam_v3_unfiltered_eval}"
+
+# Conditioning baseline selector.
+#   false: regular MAM long/short windows with online progress alignment.
+#   true:  SC baseline; flatten the complete masked action sequence, reuse it
+#          for every observation step, and do not use progress, mask, or STPM
+#          as model conditions. SC uses the standard padded diffusion MSE.
+export USE_SC="${USE_SC:-false}"
+export SC_MAX_EPISODE_STEPS="${SC_MAX_EPISODE_STEPS:-600}"
+
+export EVAL_ENV_MODE="${EVAL_ENV_MODE:-fixed}"
+export OFFICIAL_MAM_EVAL_DATASET_REPO_ID="${OFFICIAL_MAM_EVAL_DATASET_REPO_ID:-local/libero10_100_eval_official}"
+export OFFICIAL_MAM_EVAL_DATASET_ROOT="${OFFICIAL_MAM_EVAL_DATASET_ROOT:-outputs/datasets/libero10_100_eval_official}"
+if [[ "${EVAL_ENV_MODE}" == "official" ]]; then
+  export MAM_EVAL_DATASET_REPO_ID="${OFFICIAL_MAM_EVAL_DATASET_REPO_ID}"
+  export MAM_EVAL_DATASET_ROOT="${OFFICIAL_MAM_EVAL_DATASET_ROOT}"
+  export ALLOW_INDEPENDENT_EVAL_SOURCE="true"
+elif [[ "${EVAL_ENV_MODE}" == "fixed" ]]; then
+  export MAM_EVAL_DATASET_REPO_ID="${MAM_EVAL_DATASET_REPO_ID:-local/libero10_mam_v3_unfiltered_eval}"
+  export MAM_EVAL_DATASET_ROOT="${MAM_EVAL_DATASET_ROOT:-outputs/datasets/libero10_mam_v3_unfiltered_eval}"
+  export ALLOW_INDEPENDENT_EVAL_SOURCE="${ALLOW_INDEPENDENT_EVAL_SOURCE:-false}"
+else
+  echo "EVAL_ENV_MODE must be fixed or official; got ${EVAL_ENV_MODE}." >&2
+  exit 2
+fi
 
 # Mask/MAM contract. All mask settings are comma-separated lists; a single-mask
 # dataset uses a one-item list. DATA_AUGMENTATION=true expands every trajectory
@@ -71,7 +93,11 @@ export MASK_TYPES="${MASK_TYPES:-pose,points,3D_points,random_mask,mix0}"
 export TRAIN_MASK_TYPES="${TRAIN_MASK_TYPES:-${MASK_TYPES}}"
 export EVAL_MASK_TYPES="${EVAL_MASK_TYPES:-${TRAIN_MASK_TYPES}}"
 export DATA_AUGMENTATION="${DATA_AUGMENTATION:-true}"
-export MASK_LOSS_MODE="${MASK_LOSS_MODE:-weighted}"
+if [[ "${USE_SC}" == "true" ]]; then
+  export MASK_LOSS_MODE="${MASK_LOSS_MODE:-average}"
+else
+  export MASK_LOSS_MODE="${MASK_LOSS_MODE:-weighted}"
+fi
 export MASK_KNOWN_REGION_WEIGHT="${MASK_KNOWN_REGION_WEIGHT:-0.2}"
 export MASK_INPAINTING="${MASK_INPAINTING:-false}"
 export MASK_PADDING_LOSS="${MASK_PADDING_LOSS:-true}"
@@ -94,8 +120,12 @@ export EVAL_FREQ="${EVAL_FREQ:-5000}"
 export LOG_FREQ="${LOG_FREQ:-200}"
 export ENABLE_EVAL="${ENABLE_EVAL:-true}"
 export EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-1}"
-# MAM eval interprets n_episodes globally. Use five fixed episodes per LIBERO-10 task.
-export EVAL_N_EPISODES="${EVAL_N_EPISODES:-50}"
+# MAM eval interprets n_episodes globally: fixed defaults to 5/task, official to 10/task.
+if [[ "${EVAL_ENV_MODE}" == "official" ]]; then
+  export EVAL_N_EPISODES="${EVAL_N_EPISODES:-100}"
+else
+  export EVAL_N_EPISODES="${EVAL_N_EPISODES:-50}"
+fi
 export ENV_TASK="${ENV_TASK:-libero_10}"
 export ENV_TASK_IDS="${ENV_TASK_IDS:-[0,1,2,3,4,5,6,7,8,9]}"
 export ENV_CONTROL_MODE="${ENV_CONTROL_MODE:-absolute}"
@@ -105,7 +135,12 @@ export ENV_MAX_PARALLEL_TASKS="${ENV_MAX_PARALLEL_TASKS:-1}"
 export EVAL_USE_ASYNC_ENVS="${EVAL_USE_ASYNC_ENVS:-false}"
 export MIXED_PRECISION="${MIXED_PRECISION:-bf16}"
 export POLICY_DEVICE="${POLICY_DEVICE:-cuda}"
-export JOB_NAME="${JOB_NAME:-mam_libero10_v3_unfiltered_${NUM_GPUS}gpu}"
+if [[ "${USE_SC}" == "true" ]]; then
+  CONDITION_MODE="sc"
+else
+  CONDITION_MODE="mam"
+fi
+export JOB_NAME="${JOB_NAME:-${CONDITION_MODE}_libero10_v3_unfiltered_${NUM_GPUS}gpu}"
 export OUTPUT_DIR="${OUTPUT_DIR:-outputs/train/${JOB_NAME}}"
 export PRETRAINED_BACKBONE_WEIGHTS="${PRETRAINED_BACKBONE_WEIGHTS:-null}"
 export PUSH_TO_HUB="${PUSH_TO_HUB:-false}"
@@ -154,10 +189,10 @@ export SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-false}"
 export DRY_RUN="${DRY_RUN:-false}"
 
 for boolean_name in \
-  ENABLE_EVAL DATA_AUGMENTATION MASK_INPAINTING MASK_PADDING_LOSS DO_MASK_LOSS_FOR_PADDING \
+  USE_SC ENABLE_EVAL DATA_AUGMENTATION MASK_INPAINTING MASK_PADDING_LOSS DO_MASK_LOSS_FOR_PADDING \
   PUSH_TO_HUB WANDB_ENABLE CUDNN_DETERMINISTIC \
   UNET_USE_FILM_SCALE_MODULATION DIT_USE_POSITIONAL_ENCODING DIT_USE_ROPE \
-  SKIP_PREFLIGHT DRY_RUN; do
+  ALLOW_INDEPENDENT_EVAL_SOURCE SKIP_PREFLIGHT DRY_RUN; do
   value="${!boolean_name}"
   if [[ "${value}" != "true" && "${value}" != "false" ]]; then
     echo "${boolean_name} must be true or false; got ${value}." >&2
@@ -172,8 +207,24 @@ if [[ "${MASK_LOSS_MODE}" != "average" && "${MASK_LOSS_MODE}" != "weighted" ]]; 
   echo "MASK_LOSS_MODE must be average or weighted; got ${MASK_LOSS_MODE}." >&2
   exit 2
 fi
+if ! [[ "${SC_MAX_EPISODE_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "SC_MAX_EPISODE_STEPS must be a positive integer; got ${SC_MAX_EPISODE_STEPS}." >&2
+  exit 2
+fi
+if [[ "${USE_SC}" == "true" && "${MASK_LOSS_MODE}" != "average" ]]; then
+  echo "USE_SC=true requires MASK_LOSS_MODE=average (standard diffusion MSE)." >&2
+  exit 2
+fi
+if [[ "${USE_SC}" == "true" && "${MASK_INPAINTING}" != "false" ]]; then
+  echo "USE_SC=true does not support MASK_INPAINTING=true." >&2
+  exit 2
+fi
 if [[ "${ENV_CONTROL_MODE}" != "absolute" ]]; then
   echo "MAM relative-action decoding requires ENV_CONTROL_MODE=absolute." >&2
+  exit 2
+fi
+if [[ "${EVAL_ENV_MODE}" == "official" && "${EVAL_N_EPISODES}" -ne 100 ]]; then
+  echo "Official MAM eval dataset contains 10 episodes/task; EVAL_N_EPISODES must be 100 globally." >&2
   exit 2
 fi
 
@@ -196,6 +247,8 @@ eval_mask_types = parse_mask_types(sys.argv[4], "EVAL_MASK_TYPES")
 data_augmentation = sys.argv[5] == "true"
 n_obs_steps = int(sys.argv[6])
 horizon = int(sys.argv[7])
+use_sc = sys.argv[8] == "true"
+sc_max_episode_steps = int(sys.argv[9])
 expected_mask_types = {"train": train_mask_types, "eval": eval_mask_types}
 expected_assign_mode = "one_demo_multi_mask" if data_augmentation else "composition"
 expected_scope = "all_source_episodes" if data_augmentation else "per_task"
@@ -252,6 +305,22 @@ for split, root in (("train", train_root), ("eval", eval_root)):
                 f"{path}: expected expanded_episode_count={expected_count}, got {expanded_count}"
             )
     payloads[split] = data
+    if use_sc:
+        import pyarrow.parquet as pq
+
+        episode_files = sorted((root / "meta" / "episodes").glob("**/*.parquet"))
+        if not episode_files:
+            raise SystemExit(f"missing episode metadata under {root / 'meta' / 'episodes'}")
+        max_episode_length = max(
+            int(value.as_py())
+            for episode_file in episode_files
+            for value in pq.read_table(episode_file, columns=["length"])["length"]
+        )
+        if max_episode_length > sc_max_episode_steps:
+            raise SystemExit(
+                f"{root}: max episode length {max_episode_length} exceeds "
+                f"SC_MAX_EPISODE_STEPS={sc_max_episode_steps}"
+            )
 train_source_root = payloads["train"].get("source_root")
 eval_source_root = payloads["eval"].get("source_root")
 train_source_repo = payloads["train"].get("source_repo_id")
@@ -269,9 +338,9 @@ if same_source:
     )
     if overlap:
         raise SystemExit(f"train/eval source leakage: {sorted(overlap)}")
-' "${DATASET_ROOT}" "${MAM_EVAL_DATASET_ROOT}" "${TRAIN_MASK_TYPES}" "${EVAL_MASK_TYPES}" "${DATA_AUGMENTATION}" "${N_OBS_STEPS}" "${HORIZON}"
+' "${DATASET_ROOT}" "${MAM_EVAL_DATASET_ROOT}" "${TRAIN_MASK_TYPES}" "${EVAL_MASK_TYPES}" "${DATA_AUGMENTATION}" "${N_OBS_STEPS}" "${HORIZON}" "${USE_SC}" "${SC_MAX_EPISODE_STEPS}"
 
-  if [[ "${ENABLE_EVAL}" == "true" ]]; then
+  if [[ "${ENABLE_EVAL}" == "true" && "${USE_SC}" == "false" ]]; then
     python -c '
 import json
 import sys
@@ -306,6 +375,8 @@ train_cmd=(
   --policy.horizon="${HORIZON}"
   --policy.n_action_steps="${N_ACTION_STEPS}"
   --policy.use_relative_actions=true
+  --policy.use_sc="${USE_SC}"
+  --policy.sc_max_episode_steps="${SC_MAX_EPISODE_STEPS}"
   --policy.spatial_softmax_num_keypoints=32
   --policy.use_language_conditioning=true
   --policy.pretrained_backbone_weights="${PRETRAINED_BACKBONE_WEIGHTS}"
@@ -324,10 +395,15 @@ train_cmd=(
 )
 
 echo "MAM dataset: ${DATASET_ROOT}"
-echo "MAM eval dataset: ${MAM_EVAL_DATASET_ROOT}"
+echo "MAM eval: mode=${EVAL_ENV_MODE}, dataset=${MAM_EVAL_DATASET_ROOT}, episodes=${EVAL_N_EPISODES}"
+echo "Condition mode: ${CONDITION_MODE} (USE_SC=${USE_SC}, SC_MAX_EPISODE_STEPS=${SC_MAX_EPISODE_STEPS})"
 echo "Denoiser: ${DENOISER_TYPE}"
 echo "Mask: train_types=${TRAIN_MASK_TYPES}, eval_types=${EVAL_MASK_TYPES}, data_augmentation=${DATA_AUGMENTATION}, loss=${MASK_LOSS_MODE}, known_weight=${MASK_KNOWN_REGION_WEIGHT}, inpainting=${MASK_INPAINTING}"
-echo "STPM paths: ${STPM_PATHS}"
+if [[ "${USE_SC}" == "false" ]]; then
+  echo "STPM paths: ${STPM_PATHS}"
+else
+  echo "STPM: disabled by SC baseline"
+fi
 if [[ "${DRY_RUN}" == "true" ]]; then
   printf "%q " "${train_cmd[@]}"
   printf "\n"

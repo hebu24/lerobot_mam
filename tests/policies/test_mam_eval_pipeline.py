@@ -10,6 +10,7 @@ from lerobot.policies.mam.configuration_mam import MamConfig
 from lerobot.policies.mam.eval_mam import (
     MamEvalEpisode,
     MamEvaluationRuntime,
+    _build_mam_fields,
     _episode_task_description,
     _resolve_stpm_paths,
     _slice_episode_window,
@@ -77,6 +78,26 @@ def test_eval_mam_window_clamps_each_relative_offset_without_shifting():
 
     expected = torch.as_tensor(config.mam_delta_indices).clamp(0, 9).float()
     assert torch.equal(actions[:, 0], expected)
+
+
+def test_sc_eval_uses_the_complete_episode_and_zero_padding():
+    config = _config(use_sc=True, sc_max_episode_steps=6)
+    episode = _episode(0, 0, length=4)
+
+    fields = _build_mam_fields(
+        [episode],
+        progress=torch.tensor([0.75]),
+        config=config,
+        offset=0,
+        batch_size=1,
+    )
+
+    actions = fields["mam.mas_action_absolute"]
+    masks = fields["mam.mas_action_mask"]
+    assert actions.shape == (1, 6, 7)
+    torch.testing.assert_close(actions[0, :4], episode.mas_action_absolute)
+    assert torch.count_nonzero(actions[0, 4:]) == 0
+    assert torch.count_nonzero(masks[0, 4:]) == 0
 
 
 def test_mam_eval_task_description_prefers_episode_metadata():
@@ -199,6 +220,50 @@ def test_eval_all_consumes_only_the_same_selected_episode_prefix(monkeypatch):
     assert calls == [[0, 2], [1]]
     assert result["overall"]["n_episodes"] == 3
     assert [episode["episode_ix"] for episode in result["per_episode"]] == [0, 1, 2]
+
+
+def test_sc_eval_does_not_load_stpm(monkeypatch):
+    config = _config(use_sc=True, sc_max_episode_steps=32, stpm_paths={"libero_10/0": "/unused"})
+    policy = SimpleNamespace(config=config)
+
+    class FakeEnv:
+        def close(self):
+            pass
+
+    def fail_make_stpm(*args, **kwargs):
+        raise AssertionError(f"SC must not load STPM: {args=}, {kwargs=}")
+
+    def fake_eval_mam_policy(**kwargs):
+        assert kwargs["stpm"] is None
+        return {
+            "per_episode": [
+                {
+                    "episode_ix": 0,
+                    "sum_reward": 0.0,
+                    "max_reward": 0.0,
+                    "success": False,
+                    "mask_type": "random_mask",
+                    "mask_type_slot": 0,
+                }
+            ],
+            "aggregated": {"pc_success": 0.0},
+        }
+
+    monkeypatch.setattr("lerobot.policies.mam.eval_mam.make_stpm_encoder", fail_make_stpm)
+    monkeypatch.setattr("lerobot.policies.mam.eval_mam.eval_mam_policy", fake_eval_mam_policy)
+
+    result = eval_mam_policy_all(
+        envs={"libero_10": {0: FakeEnv()}},
+        policy=policy,
+        env_preprocessor=None,
+        env_postprocessor=None,
+        preprocessor=None,
+        postprocessor=None,
+        episodes=[_episode(0, 0)],
+        n_episodes=1,
+    )
+
+    assert result["overall"]["n_episodes"] == 1
 
 
 def test_mam_evaluation_runtime_shards_only_the_selected_prefix():

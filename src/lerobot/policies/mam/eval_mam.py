@@ -495,7 +495,25 @@ def _build_mam_fields(
     progresses = []
     for env_i in range(batch_size):
         ep = episodes[offset + env_i]
-        action, mask, prog = _slice_episode_window(ep, float(progress[env_i]), config)
+        if config.use_sc:
+            episode_length = int(ep.mas_action_absolute.shape[0])
+            if episode_length > config.sc_max_episode_steps:
+                raise ValueError(
+                    f"SC eval episode {ep.episode_index} length {episode_length} exceeds "
+                    f"sc_max_episode_steps={config.sc_max_episode_steps}."
+                )
+            action = ep.mas_action_absolute.new_zeros(
+                (config.sc_max_episode_steps, ep.mas_action_absolute.shape[-1])
+            )
+            mask = ep.mas_action_mask.new_zeros(
+                (config.sc_max_episode_steps, ep.mas_action_mask.shape[-1])
+            )
+            prog = ep.progress.new_zeros((config.sc_max_episode_steps, 1))
+            action[:episode_length] = ep.mas_action_absolute
+            mask[:episode_length] = ep.mas_action_mask
+            prog[:episode_length] = ep.progress
+        else:
+            action, mask, prog = _slice_episode_window(ep, float(progress[env_i]), config)
         mas_actions.append(action)
         mas_masks.append(mask)
         progresses.append(prog)
@@ -573,13 +591,17 @@ def rollout_mam(
 
         needs_prediction = len(absolute_action_queue) == 0
         if needs_prediction:
-            progress = _predict_progress(
-                stpm=stpm,
-                image_history=image_history,
-                state_history=state_history,
-                tasks=list(observation.get("task", [""] * env.num_envs)),
-                step=step,
-                max_steps=max_steps,
+            progress = (
+                torch.zeros(env.num_envs, dtype=torch.float32)
+                if config.use_sc
+                else _predict_progress(
+                    stpm=stpm,
+                    image_history=image_history,
+                    state_history=state_history,
+                    tasks=list(observation.get("task", [""] * env.num_envs)),
+                    step=step,
+                    max_steps=max_steps,
+                )
             )
             observation.update(_build_mam_fields(episodes, progress, config, episode_offset, env.num_envs))
         processed = preprocessor(observation)
@@ -788,11 +810,11 @@ def eval_mam_policy_all(
     if len(episodes) < n_episodes:
         raise ValueError(f"MAM eval requested {n_episodes} episodes but dataset only has {len(episodes)}.")
     selected_episodes = episodes[:n_episodes]
-    default_stpm = make_stpm_encoder(policy.config)
-    has_task_stpm = bool(
+    default_stpm = None if policy.config.use_sc else make_stpm_encoder(policy.config)
+    has_task_stpm = not policy.config.use_sc and bool(
         policy.config.stpm_paths or policy.config.stpm_checkpoint_paths or policy.config.stpm_config_paths
     )
-    if default_stpm is None and not has_task_stpm:
+    if not policy.config.use_sc and default_stpm is None and not has_task_stpm:
         logging.warning("MAM eval running without STPM; using rollout step ratio as progress fallback.")
 
     grouped_episodes: dict[tuple[str, int], list[MamEvalEpisode]] = defaultdict(list)
@@ -823,7 +845,7 @@ def eval_mam_policy_all(
                 env.close()
                 continue
             stpm = default_stpm
-            if task_scoped:
+            if task_scoped and not policy.config.use_sc:
                 has_override = any(
                     _map_lookup(mapping, task_group, task_id) is not None
                     for mapping in (

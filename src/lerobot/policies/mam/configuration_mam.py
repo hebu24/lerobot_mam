@@ -23,6 +23,8 @@ class MamConfig(DiffusionConfig):
     mas_long_backward_length: int = 0
     mas_long_forward_length: int = 32
     mas_long_feature_dim: int = 64
+    use_sc: bool = False
+    sc_max_episode_steps: int = 600
     loss_mode: str = "weighted"
     loss_mask_area_weight: float = 0.2
     do_mask_loss_for_padding: bool = True
@@ -44,6 +46,10 @@ class MamConfig(DiffusionConfig):
 
     @property
     def mam_delta_indices(self) -> list[int]:
+        if self.use_sc:
+            # A symmetric span this wide contains every frame of any episode
+            # with at most sc_max_episode_steps, regardless of the anchor frame.
+            return list(range(1 - self.sc_max_episode_steps, self.sc_max_episode_steps))
         start = 1 - self.n_obs_steps - self.mas_long_backward_length
         action_end = 1 - self.n_obs_steps + self.horizon
         end = max(self.mas_long_forward_length, self.mas_short_window_horizon, action_end)
@@ -69,6 +75,10 @@ class MamConfig(DiffusionConfig):
             raise ValueError("mas_long_feature_dim must be non-negative")
         if self.mas_long_feature_dim > 0 and self.mas_long_window_horizon < 4:
             raise ValueError("mas_long_window_horizon must be at least 4 for the two temporal pooling stages")
+        if self.sc_max_episode_steps <= 0:
+            raise ValueError("sc_max_episode_steps must be positive")
+        if self.use_sc and self.inpainting:
+            raise ValueError("SC baseline does not support MAM inpainting")
         if self.loss_mode not in {"average", "weighted"}:
             raise ValueError(f"Unsupported loss_mode={self.loss_mode!r}")
         if not 0.0 <= float(self.loss_mask_area_weight) <= 1.0:
