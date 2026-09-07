@@ -65,7 +65,8 @@ def episode_index(path: Path) -> int:
 def validate_metadata(dataset_dir: Path) -> tuple[dict, dict, dict]:
     info = read_json(dataset_dir / "meta" / "info.json")
     modality = read_json(dataset_dir / "meta" / "modality.json")
-    report = read_json(dataset_dir / "conversion_report.json")
+    report_path = dataset_dir / "conversion_report.json"
+    report = read_json(report_path) if report_path.is_file() else {}
 
     if info.get("codebase_version") != "v2.1":
         raise ValueError(f"expected LeRobot v2.1, got {info.get('codebase_version')!r}")

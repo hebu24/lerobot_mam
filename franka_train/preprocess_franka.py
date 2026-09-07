@@ -13,6 +13,7 @@ from common import list_traj_keys, read_camera_names
 from data_preprocess.utils.mask_utils import (
     MASK_TYPES_REQUIRING_RATIO,
     MASK_TYPES_REQUIRING_SEQ_LEN,
+    MASK_TYPES_SUPPORTING_ENDPOINTS,
     apply_mask_to_actions,
     validate_mask_config,
 )
@@ -53,6 +54,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mask-seq-len", type=int, default=20)
     parser.add_argument("--mask-value", type=float, default=0.0)
     parser.add_argument(
+        "--mask-include-endpoints",
+        action="store_true",
+        help=(
+            "for supported row-sampled masks, retain the first and last rows in "
+            "addition to the sampled rows"
+        ),
+    )
+    parser.add_argument(
         "--mask-assign-mode",
         choices=["composition", "one_demo_multi_mask"],
         default="composition",
@@ -70,6 +79,16 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.01,
         help="action robust min/max margin; 0.01 means 1%/99% quantiles, then clip before normalization",
+    )
+    parser.add_argument(
+        "--action-rotation-robust-margin",
+        type=float,
+        default=None,
+        help=(
+            "optional separate robust margin for Euler dimensions 3:6; "
+            "for example 0.001 means q0.001/q0.999 for rotation while xyz "
+            "continues to use --action-robust-margin"
+        ),
     )
     parser.add_argument(
         "--state-robust-margin",
@@ -210,11 +229,7 @@ def validate_robust_margin(margin: float, name: str) -> float:
     return margin
 
 
-def compute_robust_min_max(array_iterable, margin: float, name: str):
-    margin = validate_robust_margin(margin, name)
-    if margin <= 0.0:
-        return compute_global_min_max(array_iterable)
-
+def compute_robust_min_max(array_iterable, margin, name: str):
     arrays = []
     for array in array_iterable:
         array = np.asarray(array, dtype=np.float32)
@@ -226,8 +241,31 @@ def compute_robust_min_max(array_iterable, margin: float, name: str):
     if len(arrays) == 0:
         raise ValueError(f"cannot compute {name} from empty iterable")
     stacked = np.concatenate(arrays, axis=0)
-    lower = np.quantile(stacked, margin, axis=0)
-    upper = np.quantile(stacked, 1.0 - margin, axis=0)
+    margins = np.asarray(margin, dtype=np.float64)
+    if margins.ndim == 0:
+        margins = np.full(stacked.shape[1], float(margins), dtype=np.float64)
+    else:
+        margins = margins.reshape(-1)
+    if margins.shape != (stacked.shape[1],):
+        raise ValueError(
+            f"{name} must be scalar or have one value per dimension "
+            f"({stacked.shape[1]}), got shape {margins.shape}"
+        )
+    margins = np.asarray(
+        [validate_robust_margin(value, name) for value in margins],
+        dtype=np.float64,
+    )
+    if not np.any(margins > 0.0):
+        return compute_global_min_max([stacked])
+    lower = np.asarray(
+        [np.quantile(stacked[:, dim], margins[dim]) for dim in range(stacked.shape[1])]
+    )
+    upper = np.asarray(
+        [
+            np.quantile(stacked[:, dim], 1.0 - margins[dim])
+            for dim in range(stacked.shape[1])
+        ]
+    )
     return lower.astype(np.float32), upper.astype(np.float32)
 
 
@@ -477,7 +515,23 @@ def write_preprocessed_h5(
         meta.create_dataset("num_episodes", data=np.int32(len(mask_jobs)))
         meta.create_dataset("mask_value", data=np.float32(args.mask_value))
         meta.create_dataset("mask_seed", data=np.int32(args.mask_seed))
+        meta.create_dataset(
+            "mask_include_endpoints", data=np.bool_(args.mask_include_endpoints)
+        )
         meta.create_dataset("action_robust_margin", data=np.float32(args.action_robust_margin))
+        if args.action_rotation_robust_margin is not None:
+            meta.create_dataset(
+                "action_rotation_robust_margin",
+                data=np.float32(args.action_rotation_robust_margin),
+            )
+        action_robust_margins = np.full(
+            len(action_min), float(args.action_robust_margin), dtype=np.float32
+        )
+        if args.action_rotation_robust_margin is not None and len(action_min) >= 6:
+            action_robust_margins[3:6] = float(args.action_rotation_robust_margin)
+        meta.create_dataset("action_robust_margins", data=action_robust_margins)
+        meta.create_dataset("action_quantile_lower", data=action_robust_margins)
+        meta.create_dataset("action_quantile_upper", data=1.0 - action_robust_margins)
         meta.create_dataset("state_robust_margin", data=np.float32(args.state_robust_margin))
         meta.create_dataset("actions_clipped_to_norm_range", data=np.bool_(True))
         meta.create_dataset("states_clipped_to_norm_range", data=np.bool_(True))
@@ -510,7 +564,11 @@ def write_preprocessed_h5(
             meta,
             "normalization_method",
             "robust_min_max_clip"
-            if args.action_robust_margin > 0.0 or args.state_robust_margin > 0.0
+            if (
+                args.action_robust_margin > 0.0
+                or (args.action_rotation_robust_margin or 0.0) > 0.0
+                or args.state_robust_margin > 0.0
+            )
             else "min_max_clip",
         )
         write_string_dataset(meta, "state_path", "obs/state")
@@ -562,6 +620,7 @@ def write_preprocessed_h5(
                 mask_seq_len=mask_spec["mask_seq_len"],
                 masked_value=args.mask_value,
                 action_dim=args.action_dim,
+                mask_include_endpoints=args.mask_include_endpoints,
             )
             mas = augment_mas_with_progress_np(
                 masked_actions,
@@ -584,6 +643,9 @@ def write_preprocessed_h5(
             dst_traj.create_dataset("actions", data=normalized_actions)
             dst_traj.create_dataset("mas", data=mas)
             dst_traj.create_dataset("mask", data=keep_mask)
+            dst_traj.create_dataset(
+                "mask_include_endpoints", data=np.bool_(args.mask_include_endpoints)
+            )
             dst_traj.create_dataset("source_episode_id", data=np.int32(source_episode_id))
             write_string_dataset(dst_traj, "mask_type", str(mask_spec["mask_type"]))
             write_string_dataset(dst_traj, "mask_type_slot", str(mask_spec["mask_type_slot"]))
@@ -616,6 +678,17 @@ def write_extra_franka_meta(output_h5: Path, input_h5: Path, args: argparse.Name
 def main() -> None:
     args = parse_args()
     args.action_dim = validate_action_dim(args.action_dim)
+    args.action_robust_margin = validate_robust_margin(
+        args.action_robust_margin, "action_robust_margin"
+    )
+    if args.action_rotation_robust_margin is not None:
+        args.action_rotation_robust_margin = validate_robust_margin(
+            args.action_rotation_robust_margin,
+            "action_rotation_robust_margin",
+        )
+    args.state_robust_margin = validate_robust_margin(
+        args.state_robust_margin, "state_robust_margin"
+    )
     mixed_enabled = uses_mixed_mask(args)
     if not mixed_enabled:
         validate_mask_config(
@@ -637,6 +710,20 @@ def main() -> None:
         if mixed_enabled
         else None
     )
+    if args.mask_include_endpoints:
+        active_mask_types = (
+            [str(spec["mask_type"]) for spec in train_mask_specs]
+            if train_mask_specs is not None
+            else [str(args.mask_type)]
+        )
+        unsupported = sorted(
+            set(active_mask_types) - set(MASK_TYPES_SUPPORTING_ENDPOINTS)
+        )
+        if unsupported:
+            raise ValueError(
+                "--mask-include-endpoints is unsupported for mask types "
+                f"{unsupported}; supported={sorted(MASK_TYPES_SUPPORTING_ENDPOINTS)}"
+            )
     input_h5 = args.input_h5.resolve()
     out_h5 = (
         mixed_output_path(args, train_mask_specs)
@@ -650,10 +737,17 @@ def main() -> None:
         traj_keys = list_traj_keys(src_file, num_traj=args.num_traj)
         for traj_key in traj_keys:
             validate_raw_traj(src_file, traj_key, args.action_dim)
+        action_margins = np.full(
+            min(6, int(args.action_dim)),
+            float(args.action_robust_margin),
+            dtype=np.float64,
+        )
+        if args.action_rotation_robust_margin is not None and action_margins.size >= 6:
+            action_margins[3:6] = float(args.action_rotation_robust_margin)
         action_min, action_max = compute_robust_min_max(
             iter_action_arrays(src_file, traj_keys, args.action_dim),
-            margin=args.action_robust_margin,
-            name="action_robust_margin",
+            margin=action_margins,
+            name="action_robust_margins",
         )
         state_min, state_max = compute_robust_min_max(
             iter_state_arrays(src_file, traj_keys),
@@ -702,6 +796,8 @@ def main() -> None:
         f"trajs={written_trajs} state_dim={state_min.shape[0]} "
         f"action_dim={args.action_dim} "
         f"action_margin={args.action_robust_margin:g} "
+        f"rotation_margin={args.action_rotation_robust_margin} "
+        f"endpoints={bool(args.mask_include_endpoints)} "
         f"state_margin={args.state_robust_margin:g} "
         f"image_size={args.image_size}"
     )

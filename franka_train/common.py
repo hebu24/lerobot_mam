@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import sys
 import types
@@ -355,18 +356,19 @@ def save_checkpoint(
     agent: torch.nn.Module,
     ema: Any,
     ema_agent: torch.nn.Module,
+    checkpoint_contract: dict[str, Any] | None = None,
 ) -> Path:
     ckpt_dir = Path("runs") / run_name / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     ema.copy_to(ema_agent.parameters())
     ckpt_path = ckpt_dir / f"{tag}.pt"
-    torch.save(
-        {
-            "agent": agent.state_dict(),
-            "ema_agent": ema_agent.state_dict(),
-        },
-        ckpt_path,
-    )
+    payload: dict[str, Any] = {
+        "agent": agent.state_dict(),
+        "ema_agent": ema_agent.state_dict(),
+    }
+    if checkpoint_contract is not None:
+        payload["mam_training_contract"] = dict(checkpoint_contract)
+    torch.save(payload, ckpt_path)
     return ckpt_path
 
 
@@ -375,8 +377,16 @@ def save_latest_checkpoint(
     agent: torch.nn.Module,
     ema: Any,
     ema_agent: torch.nn.Module,
+    checkpoint_contract: dict[str, Any] | None = None,
 ) -> Path:
-    return save_checkpoint(run_name, "latest", agent, ema, ema_agent)
+    return save_checkpoint(
+        run_name,
+        "latest",
+        agent,
+        ema,
+        ema_agent,
+        checkpoint_contract=checkpoint_contract,
+    )
 
 
 def should_save_periodic(step: int, save_start_iter: int, save_freq: int | None) -> bool:
@@ -602,6 +612,7 @@ def train_no_eval(
     compute_loss,
     after_agent_built=None,
     validate_fn=None,
+    checkpoint_contract: dict[str, Any] | None = None,
 ) -> None:
     from diffusers.optimization import get_scheduler
     from diffusers.training_utils import EMAModel
@@ -675,8 +686,21 @@ def train_no_eval(
             agent.train()
 
         if should_save_periodic(step, args.save_start_iter, args.save_freq):
-            save_checkpoint(run_name, str(step), agent, ema, ema_agent)
-            save_latest_checkpoint(run_name, agent, ema, ema_agent)
+            save_checkpoint(
+                run_name,
+                str(step),
+                agent,
+                ema,
+                ema_agent,
+                checkpoint_contract=checkpoint_contract,
+            )
+            save_latest_checkpoint(
+                run_name,
+                agent,
+                ema,
+                ema_agent,
+                checkpoint_contract=checkpoint_contract,
+            )
             last_saved_step = step
             print(f"[checkpoint] saved step={step}")
 
@@ -686,7 +710,13 @@ def train_no_eval(
     if last_loss is not None:
         writer.add_scalar("losses/total_loss", last_loss, int(args.total_iters))
     if last_saved_step != int(args.total_iters):
-        save_latest_checkpoint(run_name, agent, ema, ema_agent)
+        save_latest_checkpoint(
+            run_name,
+            agent,
+            ema,
+            ema_agent,
+            checkpoint_contract=checkpoint_contract,
+        )
         print(f"[checkpoint] saved latest at final step={args.total_iters}")
     writer.close()
     pbar.close()
@@ -720,6 +750,190 @@ def load_action_stats_from_h5(data_path: str) -> tuple[np.ndarray, np.ndarray]:
         np.asarray(meta["action_min"], dtype=np.float32),
         np.asarray(meta["action_max"], dtype=np.float32),
     )
+
+
+def _normalization_array(value: Any, name: str) -> np.ndarray:
+    if torch.is_tensor(value):
+        value = value.detach().cpu().numpy()
+    array = np.asarray(value, dtype=np.float32)
+    if array.ndim != 1 or array.size == 0:
+        raise ValueError(f"{name} must be a non-empty 1D array, got {array.shape}")
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} contains non-finite values")
+    return array
+
+
+def _normalization_pair(mins: Any, maxs: Any, name: str) -> tuple[np.ndarray, np.ndarray]:
+    mins = _normalization_array(mins, f"{name}_min")
+    maxs = _normalization_array(maxs, f"{name}_max")
+    if mins.shape != maxs.shape:
+        raise ValueError(
+            f"{name} min/max shapes differ: {mins.shape} vs {maxs.shape}"
+        )
+    if np.any(maxs < mins):
+        raise ValueError(f"{name}_max must be greater than or equal to {name}_min")
+    return mins, maxs
+
+
+def _jsonable_meta_value(value: Any) -> Any:
+    value = np.asarray(value)
+    if value.shape == ():
+        value = value.item()
+        if isinstance(value, bytes):
+            return value.decode("utf-8")
+        if isinstance(value, np.generic):
+            return value.item()
+        return value
+    return [
+        item.decode("utf-8") if isinstance(item, bytes) else item
+        for item in value.tolist()
+    ]
+
+
+def _copy_meta_fields(
+    output: dict[str, Any],
+    meta: dict[str, Any],
+    fields: tuple[str, ...],
+) -> None:
+    for field in fields:
+        if field in meta:
+            output[field] = _jsonable_meta_value(meta[field])
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary_path.open("w", encoding="utf-8") as file:
+            json.dump(payload, file, indent=2)
+            file.write("\n")
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def export_run_normalization_jsons(
+    *,
+    run_name: str,
+    data_path: str,
+    action_data_path: str | None = None,
+    action_min: Any,
+    action_max: Any,
+    state_min: Any,
+    state_max: Any,
+    final_step: int,
+    action_metadata_overrides: dict[str, Any] | None = None,
+) -> tuple[Path, Path]:
+    """Export the exact Franka policy normalization contract beside a run."""
+
+    action_min, action_max = _normalization_pair(
+        action_min, action_max, "action"
+    )
+    state_min, state_max = _normalization_pair(state_min, state_max, "state")
+    state_meta = load_meta(data_path)
+    action_data_path = action_data_path or data_path
+    action_meta = load_meta(action_data_path)
+
+    run_dir = Path("runs") / run_name
+    numbered_checkpoint = run_dir / "checkpoints" / f"{int(final_step)}.pt"
+    latest_checkpoint = run_dir / "checkpoints" / "latest.pt"
+    checkpoint_path = (
+        numbered_checkpoint if numbered_checkpoint.exists() else latest_checkpoint
+    )
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(
+            f"final checkpoint not found at {numbered_checkpoint} or {latest_checkpoint}"
+        )
+
+    resolved_data_path = str(Path(data_path).resolve())
+    resolved_action_data_path = str(Path(action_data_path).resolve())
+    resolved_checkpoint_path = str(checkpoint_path.resolve())
+    action_normalization_method = _jsonable_meta_value(
+        action_meta.get("normalization_method", "min_max")
+    )
+    state_normalization_method = _jsonable_meta_value(
+        state_meta.get("normalization_method", "min_max")
+    )
+
+    action_output: dict[str, Any] = {
+        "min": action_min.tolist(),
+        "max": action_max.tolist(),
+        # Real-Franka deployment tools historically require these names. The
+        # per-dimension quantile fields remain authoritative for mixed margins.
+        "q01": action_min.tolist(),
+        "q99": action_max.tolist(),
+        "normalization_method": action_normalization_method,
+    }
+    _copy_meta_fields(
+        action_output,
+        action_meta,
+        (
+            "action_robust_margin",
+            "action_rotation_robust_margin",
+            "action_robust_margins",
+            "action_quantile_lower",
+            "action_quantile_upper",
+            "normalized_action_dims",
+            "actions_clipped_to_norm_range",
+            "actions_normalized",
+            "action_dim",
+        ),
+    )
+    if action_metadata_overrides:
+        action_output.update(
+            {
+                str(key): _jsonable_meta_value(value)
+                for key, value in action_metadata_overrides.items()
+            }
+        )
+    normalized_action_dims = action_output.get(
+        "normalized_action_dims", list(range(action_min.size))
+    )
+    action_output["normalized_action_dims"] = normalized_action_dims
+    action_output["gripper_normalized"] = (
+        int(action_output.get("action_dim", action_min.size)) - 1
+        in {int(value) for value in normalized_action_dims}
+    )
+    action_output["source_h5"] = resolved_action_data_path
+    action_output["source_checkpoint"] = resolved_checkpoint_path
+
+    state_output: dict[str, Any] = {
+        "state_min": state_min.tolist(),
+        "state_max": state_max.tolist(),
+        "state_dim": int(state_min.size),
+        "normalization_method": state_normalization_method,
+    }
+    _copy_meta_fields(
+        state_output,
+        state_meta,
+        (
+            "state_robust_margin",
+            "normalized_state_dims",
+            "states_clipped_to_norm_range",
+            "states_normalized",
+            "state_paths",
+        ),
+    )
+    state_output.setdefault("normalized_state_dims", list(range(state_min.size)))
+    raw_state_schema = state_meta.get("state_schema_json")
+    if raw_state_schema is not None:
+        raw_state_schema = _jsonable_meta_value(raw_state_schema)
+        state_output["state_schema"] = (
+            json.loads(raw_state_schema)
+            if isinstance(raw_state_schema, str)
+            else raw_state_schema
+        )
+    state_output["source_h5"] = resolved_data_path
+    state_output["source_checkpoint"] = resolved_checkpoint_path
+
+    action_path = run_dir / "action_norm.json"
+    state_path = run_dir / "state_norm.json"
+    _write_json_atomic(action_path, action_output)
+    _write_json_atomic(state_path, state_output)
+    print(f"[normalization] exported action stats to {action_path}")
+    print(f"[normalization] exported state stats to {state_path}")
+    return action_path, state_path
 
 
 def state_schema_from_raw_obs_space(raw_obs_space: spaces.Dict) -> list[dict[str, Any]]:

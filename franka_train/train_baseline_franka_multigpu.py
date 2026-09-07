@@ -267,6 +267,7 @@ def main() -> None:
             action_dim=args.action_dim,
             action_norm_path=args.action_norm_path,
             traj_indices=train_traj_indices,
+            action_space=args.action_space,
         )
         if _is_main(rank):
             dataset.debug_print_sample(0)
@@ -291,6 +292,8 @@ def main() -> None:
                 action_dim=args.action_dim,
                 action_norm_path=args.action_norm_path,
                 traj_indices=val_traj_indices,
+                action_space=args.action_space,
+                relative_action_stats=dataset.relative_action_stats,
             )
 
         policy = baseline_mod.Agent(env, args).to(device)

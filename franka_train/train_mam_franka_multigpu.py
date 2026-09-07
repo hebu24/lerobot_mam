@@ -20,6 +20,7 @@ from common import (
     IterationBasedBatchSampler,
     build_open_loop_validator,
     build_policy_env_stub,
+    export_run_normalization_jsons,
     load_action_stats_from_h5,
     make_obs_process_fn,
     make_run_name,
@@ -29,7 +30,13 @@ from common import (
     should_save_periodic,
     worker_init_fn,
 )
-from train_mam_franka import Args, configure_args, mam_mod, patch_mam_module
+from train_mam_franka import (
+    Args,
+    build_mam_training_contract,
+    configure_args,
+    mam_mod,
+    patch_mam_module,
+)
 
 
 class MamLossModule(nn.Module):
@@ -181,6 +188,7 @@ def _train(
     rank: int,
     local_rank: int,
     world_size: int,
+    checkpoint_contract: dict | None,
 ) -> None:
     is_main = rank == 0
     writer = _build_writer(run_name, args, world_size) if is_main else None
@@ -281,8 +289,21 @@ def _train(
         if distributed and save_now:
             dist.barrier()
         if is_main and save_now:
-            save_checkpoint(run_name, str(step), policy, ema, ema_agent)
-            save_latest_checkpoint(run_name, policy, ema, ema_agent)
+            save_checkpoint(
+                run_name,
+                str(step),
+                policy,
+                ema,
+                ema_agent,
+                checkpoint_contract=checkpoint_contract,
+            )
+            save_latest_checkpoint(
+                run_name,
+                policy,
+                ema,
+                ema_agent,
+                checkpoint_contract=checkpoint_contract,
+            )
             last_saved_step = step
             print(f"[checkpoint] saved step={step}")
         if distributed and save_now:
@@ -298,7 +319,13 @@ def _train(
         if writer is not None and last_loss is not None:
             writer.add_scalar("losses/total_loss", last_loss, int(args.total_iters))
         if last_saved_step != int(args.total_iters):
-            save_latest_checkpoint(run_name, policy, ema, ema_agent)
+            save_latest_checkpoint(
+                run_name,
+                policy,
+                ema,
+                ema_agent,
+                checkpoint_contract=checkpoint_contract,
+            )
             print(f"[checkpoint] saved latest at final step={args.total_iters}")
         if writer is not None:
             writer.close()
@@ -392,6 +419,16 @@ def main() -> None:
         if dataset.state_min is not None and dataset.state_max is not None:
             policy.set_state_normalizer(dataset.state_min, dataset.state_max, device)
             ema_agent.set_state_normalizer(dataset.state_min, dataset.state_max, device)
+        checkpoint_contract = None
+        if rank == 0:
+            checkpoint_contract = build_mam_training_contract(
+                args,
+                policy,
+                denorm_mins,
+                denorm_maxs,
+            )
+        if distributed:
+            dist.barrier()
 
         _train(
             run_name=run_name,
@@ -405,7 +442,19 @@ def main() -> None:
             rank=rank,
             local_rank=local_rank,
             world_size=world_size,
+            checkpoint_contract=checkpoint_contract,
         )
+        if rank == 0:
+            export_run_normalization_jsons(
+                run_name=run_name,
+                data_path=args.demo_path,
+                action_data_path=args.action_norm_path or args.demo_path,
+                action_min=denorm_mins,
+                action_max=denorm_maxs,
+                state_min=dataset.state_min,
+                state_max=dataset.state_max,
+                final_step=args.total_iters,
+            )
         env.close()
     finally:
         _cleanup_distributed(distributed)
