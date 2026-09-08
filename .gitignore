@@ -162,6 +162,14 @@ sbatch*.sh
 # W&B
 wandb/
 
+# Model checkpoints and weights
+checkpoints/
+checkpoint*/
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+
 # Dev scripts
 .dev/
 
@@ -179,3 +187,7 @@ outputs/
 *.urdf
 *.xml
 *.part
+
+# Runtime robot description assets required by mam_infer_tmp
+!mam_infer_tmp/assets/**/*.stl
+!mam_infer_tmp/assets/**/*.urdf
